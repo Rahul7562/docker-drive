@@ -47,6 +47,19 @@ dstatus
 
 The installer never edits `.bashrc` itself.
 
+### Install missing system dependencies automatically
+
+On a fresh machine you can let the installer install missing tools with
+`apt-get`, `dnf`, `yum`, `pacman`, `zypper` or `apk`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --with-deps
+```
+
+This may ask for `sudo`. It installs Docker, rclone, pigz and the basic archive
+tools when they are missing, and tries to enable the Docker service. Cloud
+credentials are never configured automatically; run `rclone config` yourself.
+
 ### Requirements
 
 | Requirement | Needed for |

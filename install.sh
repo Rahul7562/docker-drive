@@ -29,6 +29,7 @@ BIN_DIR="${DDM_BIN_DIR:-$HOME/.local/bin}"
 PYTHON_BIN="${DOCKER_DRIVE_PYTHON:-python3}"
 ACTION="install"
 PURGE=0
+WITH_DEPS=0
 TMP_DIR=""
 
 COMMANDS=(dpush dpull dlist dverify dstatus)
@@ -49,8 +50,10 @@ usage() {
 Docker Drive Environment Manager installer
 
 Usage:
-  install.sh [--uninstall [--purge]] [--help]
+  install.sh [--with-deps] [--uninstall [--purge]] [--help]
 
+  --with-deps  attempt to install missing system tools (Docker, rclone, pigz)
+               with apt-get, dnf, pacman, zypper or apk where available
   --uninstall  remove the application and its command entry points
   --purge      with --uninstall, also remove config.json and runtime data
 
@@ -67,6 +70,7 @@ parse_args() {
         case "$1" in
             --uninstall|uninstall) ACTION="uninstall" ;;
             --purge) PURGE=1 ;;
+            --with-deps|--install-deps) WITH_DEPS=1 ;;
             --help|-h) usage; exit 0 ;;
             *) err "unknown argument: $1 (try --help)" ;;
         esac
@@ -80,6 +84,94 @@ require_basic_tools() {
         || err "Python 3.8 or newer is required"
     command -v tar >/dev/null 2>&1 || err "tar is required but was not found"
 }
+
+sudo_prefix() {
+    if [ "$(id -u)" -eq 0 ]; then
+        return 0
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        printf '%s\n' "sudo"
+    fi
+}
+
+run_privileged() {
+    local sudo_cmd
+    sudo_cmd="$(sudo_prefix)"
+    if [ -n "$sudo_cmd" ]; then
+        "$sudo_cmd" "$@"
+    else
+        "$@"
+    fi
+}
+
+install_dependencies() {
+    local missing=()
+    local tool
+    for tool in python3 tar gzip; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    for tool in docker rclone pigz; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    say "Missing tools: ${missing[*]}"
+    if [ "$WITH_DEPS" -ne 1 ]; then
+        say "Install hints (choose your distribution):"
+        say "  Debian/Ubuntu : sudo apt-get update && sudo apt-get install -y docker.io rclone pigz"
+        say "  Fedora/RHEL   : sudo dnf install -y docker rclone pigz"
+        say "  Arch          : sudo pacman -Sy --noconfirm docker rclone pigz"
+        say "  openSUSE      : sudo zypper install -y docker rclone pigz"
+        say "  Alpine        : sudo apk add docker rclone pigz"
+        say "Re-run with --with-deps to let this installer try the above automatically."
+        return 0
+    fi
+
+    if [ "$(id -u)" -ne 0 ] && [ -z "$(sudo_prefix)" ]; then
+        warn "installing dependencies requires root or sudo; run as root or install manually"
+        return 0
+    fi
+
+    if command -v apt-get >/dev/null 2>&1; then
+        run_privileged apt-get update
+        run_privileged apt-get install -y ca-certificates curl python3 tar gzip pigz docker.io rclone
+    elif command -v dnf >/dev/null 2>&1; then
+        run_privileged dnf install -y python3 tar gzip pigz docker rclone
+    elif command -v yum >/dev/null 2>&1; then
+        run_privileged yum install -y python3 tar gzip pigz docker rclone
+    elif command -v pacman >/dev/null 2>&1; then
+        run_privileged pacman -Sy --noconfirm python tar gzip pigz docker rclone
+    elif command -v zypper >/dev/null 2>&1; then
+        run_privileged zypper install -y python3 tar gzip pigz docker rclone
+    elif command -v apk >/dev/null 2>&1; then
+        run_privileged apk add python3 tar gzip pigz docker rclone
+    else
+        warn "no supported package manager found; install Docker, rclone and pigz manually"
+        return 0
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        run_privileged systemctl enable --now docker >/dev/null 2>&1 || \
+            warn "could not start the Docker service; start it manually"
+    fi
+    if [ "$(id -u)" -ne 0 ] && command -v getent >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then
+        local current_user="${USER:-$(id -un)}"
+        if ! id -nG "$current_user" 2>/dev/null | grep -qw docker; then
+            say "Adding $current_user to the docker group (log out and back in for it to apply)..."
+            run_privileged usermod -aG docker "$current_user" || warn "could not add $current_user to the docker group"
+        fi
+    fi
+
+    for tool in docker rclone pigz; do
+        command -v "$tool" >/dev/null 2>&1 || warn "$tool is still not available; install it manually"
+    done
+    if ! command -v rclone >/dev/null 2>&1 || ! rclone listremotes 2>/dev/null | grep -q .; then
+        say "Configure cloud storage with: rclone config"
+    fi
+}
+
 
 check_optional_tools() {
     command -v docker >/dev/null 2>&1 || warn "docker was not found; install Docker before using dpush/dpull"
@@ -135,6 +227,7 @@ resolve_source() {
 }
 
 install_app() {
+    install_dependencies
     require_basic_tools
     check_optional_tools
 
