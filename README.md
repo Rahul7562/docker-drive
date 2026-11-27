@@ -28,15 +28,20 @@ No daemon, database, web server, registry or continuously running service.
 curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash
 ```
 
-The installer:
+The installer is fully automated:
 
 - checks Python 3.8+, `tar`, `gzip`, and optionally Docker, rclone and pigz;
 - installs the application to `~/.local/share/docker-drive`;
 - creates the `dpush`, `dpull`, `dlist`, `dverify` and `dstatus` commands in
   `~/.local/bin`;
-- generates `config.json` from `config.example.json` and auto-detects the first
-  configured rclone remote;
-- verifies the installation and prints the exact `.bashrc` lines if needed.
+- **automatically adds the command directory to `~/.bashrc`** (a timestamped
+  backup of the file is saved first, and the update is skipped if the path is
+  already present);
+- detects your rclone remote, or offers to run `rclone config` when an
+  interactive terminal is available;
+- writes `config.json` and prints its exact location, the resolved cloud path
+  and how to change it;
+- verifies the installation.
 
 After it finishes:
 
@@ -45,7 +50,87 @@ source ~/.bashrc
 dstatus
 ```
 
-The installer never edits `.bashrc` itself.
+The installer never stores cloud credentials itself. It either uses an
+existing rclone remote or walks you into `rclone config`; credentials remain in
+your rclone configuration.
+
+### Where `config.json` lives and how to set it up
+
+```text
+~/.local/share/docker-drive/config.json
+```
+
+The installer creates it from `config.example.json` and fills in the detected
+rclone remote. The two keys that decide where backups are stored are:
+
+```json
+{
+  "rclone": {
+    "remote": "gdrive:",
+    "root": "Docker-Images"
+  }
+}
+```
+
+That means backups live under:
+
+```text
+gdrive:Docker-Images/<environment>/<version>/
+```
+
+To point it somewhere else:
+
+```bash
+nano ~/.local/share/docker-drive/config.json
+# then verify:
+rclone lsd gdrive:
+dstatus
+```
+
+If no rclone remote exists yet:
+
+```bash
+rclone config
+# create a remote, for example:
+#   name: gdrive
+#   storage: drive
+# then edit config.json if the remote name differs
+```
+
+Other useful keys:
+
+- `rclone.config_path` — path to `rclone.conf`; leave as the default unless
+  your rclone configuration lives elsewhere.
+- `compression.program` — `auto`, `gzip` or `pigz`; `compression.level` 1–9.
+- `restore.port_conflict` — `fail` (default) or `auto`.
+- `cleanup.protected_paths` — extra host paths that must never be deleted.
+
+### Installer options
+
+| Option | Meaning |
+|---|---|
+| `--with-deps` | Install missing Docker/rclone/pigz with the system package manager. |
+| `--remote NAME:` | Use this rclone remote instead of auto-detection. |
+| `--remote-root PATH` | Remote directory, default `Docker-Images`. |
+| `--configure-rclone` | Run `rclone config` if no remote is configured. |
+| `--no-rclone` | Skip rclone detection, configuration and remote checks. |
+| `--no-bashrc` | Do not edit the shell rc; print the PATH line instead. |
+| `--bashrc PATH` | Edit a different shell rc file. |
+| `--uninstall` | Remove the commands, PATH block and application directory. |
+| `--purge` | Remove config.json and runtime data during uninstall (a config backup is still saved). |
+
+Examples:
+
+```bash
+# Fully automatic, including system packages
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --with-deps
+
+# Use a specific remote and root
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --remote gdrive: --remote-root Docker-Images
+
+# Skip shell rc editing
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --no-bashrc
+```
 
 ### Install missing system dependencies automatically
 
@@ -110,9 +195,9 @@ DDM_SOURCE_DIR=/path/to/docker-drive ./install.sh
 curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --uninstall
 ```
 
-The uninstaller removes the command entry points and the application directory,
-and saves a timestamped backup of `config.json` in your home directory. Cloud
-backups are never touched.
+The uninstaller removes the command entry points, the PATH block it added to
+`~/.bashrc`, and the application directory, and saves a timestamped backup of
+`config.json` in your home directory. Cloud backups are never touched.
 
 ---
 

@@ -10,10 +10,21 @@
 #   cd docker-drive
 #   ./install.sh
 #
+# The installer:
+#   * installs the application under ~/.local/share/docker-drive
+#   * creates the dpush/dpull/dlist/dverify/dstatus commands in ~/.local/bin
+#   * adds the command directory to ~/.bashrc automatically (backed up)
+#   * detects or helps configure an rclone remote
+#   * writes config.json and prints its exact location and cloud path
+#
 # Environment overrides:
 #   DOCKER_DRIVE_HOME   install directory (default: ~/.local/share/docker-drive)
 #   DDM_BIN_DIR         command directory (default: ~/.local/bin)
+#   DDM_BASHRC          shell rc file to edit (default: ~/.bashrc)
 #   DOCKER_DRIVE_PYTHON python interpreter (default: python3)
+#   DDM_RCLONE_BIN      rclone executable (default: rclone)
+#   DDM_REMOTE          rclone remote, e.g. "gdrive:"
+#   DDM_REMOTE_ROOT     remote directory (default: Docker-Images)
 #   DDM_REPO_OWNER      GitHub owner (default: Rahul7562)
 #   DDM_REPO_NAME       GitHub repository (default: docker-drive)
 #   DDM_REF             branch/tag/commit to download (default: main)
@@ -26,10 +37,17 @@ REPO_NAME="${DDM_REPO_NAME:-docker-drive}"
 REPO_REF="${DDM_REF:-main}"
 INSTALL_DIR="${DOCKER_DRIVE_HOME:-$HOME/.local/share/docker-drive}"
 BIN_DIR="${DDM_BIN_DIR:-$HOME/.local/bin}"
+BASHRC="${DDM_BASHRC:-$HOME/.bashrc}"
 PYTHON_BIN="${DOCKER_DRIVE_PYTHON:-python3}"
+RCLONE_BIN="${DDM_RCLONE_BIN:-rclone}"
+REMOTE="${DDM_REMOTE:-}"
+REMOTE_ROOT="${DDM_REMOTE_ROOT:-Docker-Images}"
 ACTION="install"
 PURGE=0
 WITH_DEPS=0
+EDIT_BASHRC=1
+CONFIGURE_RCLONE="auto"
+RCLONE_READY=0
 TMP_DIR=""
 
 COMMANDS=(dpush dpull dlist dverify dstatus)
@@ -50,18 +68,24 @@ usage() {
 Docker Drive Environment Manager installer
 
 Usage:
-  install.sh [--with-deps] [--uninstall [--purge]] [--help]
+  install.sh [options]
 
-  --with-deps  attempt to install missing system tools (Docker, rclone, pigz)
-               with apt-get, dnf, pacman, zypper or apk where available
-  --uninstall  remove the application and its command entry points
-  --purge      with --uninstall, also remove config.json and runtime data
+Options:
+  --with-deps           install missing system tools (Docker, rclone, pigz)
+                        with apt-get, dnf, yum, pacman, zypper or apk
+  --remote NAME:        use this rclone remote (default: auto-detect)
+  --remote-root PATH    remote directory (default: Docker-Images)
+  --configure-rclone    run "rclone config" if no remote is configured
+  --no-rclone           skip rclone detection/configuration and remote checks
+  --no-bashrc           do not edit the shell rc file; print the PATH line
+  --bashrc PATH         edit this shell rc file instead of ~/.bashrc
+  --uninstall           remove the application and its command entry points
+  --purge               with --uninstall, also remove config.json/runtime data
+  --help                show this help
 
-Environment:
-  DOCKER_DRIVE_HOME   default: \$HOME/.local/share/docker-drive
-  DDM_BIN_DIR         default: \$HOME/.local/bin
-  DDM_REF             git ref to download (default: main)
-  DDM_SOURCE_DIR      install from a local checkout directory
+After installation:
+  config file : \$DOCKER_DRIVE_HOME/config.json
+  cloud path  : <rclone.remote><rclone.root>/<environment>/<version>/
 EOF
 }
 
@@ -71,6 +95,24 @@ parse_args() {
             --uninstall|uninstall) ACTION="uninstall" ;;
             --purge) PURGE=1 ;;
             --with-deps|--install-deps) WITH_DEPS=1 ;;
+            --configure-rclone) CONFIGURE_RCLONE=1 ;;
+            --no-rclone|--skip-rclone) CONFIGURE_RCLONE=0 ;;
+            --no-bashrc|--skip-bashrc) EDIT_BASHRC=0 ;;
+            --remote)
+                shift
+                [ $# -gt 0 ] || err "--remote requires a value, e.g. --remote gdrive:"
+                REMOTE="$1"
+                ;;
+            --remote-root)
+                shift
+                [ $# -gt 0 ] || err "--remote-root requires a value"
+                REMOTE_ROOT="$1"
+                ;;
+            --bashrc)
+                shift
+                [ $# -gt 0 ] || err "--bashrc requires a path"
+                BASHRC="$1"
+                ;;
             --help|-h) usage; exit 0 ;;
             *) err "unknown argument: $1 (try --help)" ;;
         esac
@@ -78,12 +120,7 @@ parse_args() {
     done
 }
 
-require_basic_tools() {
-    command -v "$PYTHON_BIN" >/dev/null 2>&1 || err "python3 is required but was not found"
-    "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' \
-        || err "Python 3.8 or newer is required"
-    command -v tar >/dev/null 2>&1 || err "tar is required but was not found"
-}
+# ---------------------------------------------------------------- dependencies
 
 sudo_prefix() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -167,19 +204,22 @@ install_dependencies() {
     for tool in docker rclone pigz; do
         command -v "$tool" >/dev/null 2>&1 || warn "$tool is still not available; install it manually"
     done
-    if ! command -v rclone >/dev/null 2>&1 || ! rclone listremotes 2>/dev/null | grep -q .; then
-        say "Configure cloud storage with: rclone config"
-    fi
 }
 
+require_basic_tools() {
+    command -v "$PYTHON_BIN" >/dev/null 2>&1 || err "python3 is required but was not found"
+    "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' \
+        || err "Python 3.8 or newer is required"
+    command -v tar >/dev/null 2>&1 || err "tar is required but was not found"
+}
 
 check_optional_tools() {
     command -v docker >/dev/null 2>&1 || warn "docker was not found; install Docker before using dpush/dpull"
-    command -v rclone >/dev/null 2>&1 || warn "rclone was not found; install and configure rclone before using dpush/dpull"
-    command -v pigz >/dev/null 2>&1 || say "INFO: pigz not found; gzip will be used (slower)."
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 \
         || warn "neither curl nor wget was found; the one-line installer needs one of them"
 }
+
+# ---------------------------------------------------------------- source fetch
 
 download() {
     local url="$1" output="$2"
@@ -193,7 +233,6 @@ download() {
 }
 
 resolve_source() {
-    # Local checkout next to this script.
     local script="${BASH_SOURCE[0]:-}"
     if [ -n "${DDM_SOURCE_DIR:-}" ]; then
         [ -f "$DDM_SOURCE_DIR/docker_drive.py" ] || err "DDM_SOURCE_DIR does not contain docker_drive.py: $DDM_SOURCE_DIR"
@@ -209,7 +248,6 @@ resolve_source() {
         fi
     fi
 
-    # Piped install: download the repository tarball.
     command -v tar >/dev/null 2>&1 || err "tar is required to extract the repository"
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/docker-drive-install.XXXXXX")"
     local archive="$TMP_DIR/repo.tar.gz"
@@ -225,6 +263,253 @@ resolve_source() {
     [ -n "$extracted" ] || err "failed to extract the repository archive"
     printf '%s\n' "$extracted"
 }
+
+# ---------------------------------------------------------------- rclone setup
+
+prompt_tty() {
+    local prompt="$1" answer=""
+    if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+        return 1
+    fi
+    printf '%s' "$prompt" >/dev/tty
+    if ! IFS= read -r answer </dev/tty; then
+        return 1
+    fi
+    case "$answer" in
+        ""|y|Y|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+detect_remote() {
+    if command -v "$RCLONE_BIN" >/dev/null 2>&1; then
+        "$RCLONE_BIN" listremotes 2>/dev/null | head -n 1 || true
+    fi
+}
+
+run_rclone_config() {
+    if ! command -v "$RCLONE_BIN" >/dev/null 2>&1; then
+        warn "$RCLONE_BIN is not installed; cannot run rclone config"
+        return 1
+    fi
+    if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+        say "Starting rclone config. Create a remote (for example: name 'gdrive', type 'drive')."
+        "$RCLONE_BIN" config </dev/tty >/dev/tty 2>&1 || {
+            warn "rclone config did not complete successfully"
+            return 1
+        }
+        return 0
+    fi
+    warn "no interactive terminal available; run rclone config manually"
+    return 1
+}
+
+setup_rclone() {
+    if [ -n "$REMOTE" ]; then
+        case "$REMOTE" in
+            *:) ;;
+            *) REMOTE="$REMOTE:" ;;
+        esac
+    fi
+
+    if [ "$CONFIGURE_RCLONE" = "0" ]; then
+        if [ -z "$REMOTE" ]; then
+            REMOTE="gdrive:"
+        fi
+        return 0
+    fi
+
+    local detected=""
+    if [ -n "$REMOTE" ]; then
+        :
+    else
+        detected="$(detect_remote)"
+        if [ -n "$detected" ]; then
+            REMOTE="$detected"
+        fi
+    fi
+
+    if [ -z "$REMOTE" ]; then
+        local should_configure=0
+        if [ "$CONFIGURE_RCLONE" = "1" ]; then
+            should_configure=1
+        elif prompt_tty "No rclone remote found. Run 'rclone config' now? [Y/n] "; then
+            should_configure=1
+        fi
+        if [ "$should_configure" -eq 1 ]; then
+            run_rclone_config || true
+            detected="$(detect_remote)"
+            if [ -n "$detected" ]; then
+                REMOTE="$detected"
+            fi
+        fi
+    fi
+
+    if [ -z "$REMOTE" ]; then
+        REMOTE="gdrive:"
+        warn "no rclone remote is configured"
+        say ""
+        say "Set up cloud storage manually:"
+        say "  1. Run:  rclone config"
+        say "  2. Create a remote (example name: gdrive, storage type: drive)"
+        say "  3. Re-run this installer, or edit $INSTALL_DIR/config.json and set:"
+        say "       \"rclone\": { \"remote\": \"gdrive:\", \"root\": \"$REMOTE_ROOT\" }"
+        say ""
+    fi
+
+    if command -v "$RCLONE_BIN" >/dev/null 2>&1; then
+        local target="${REMOTE}${REMOTE_ROOT}"
+        if [ -n "$REMOTE_ROOT" ]; then
+            if "$RCLONE_BIN" mkdir "$target" >/dev/null 2>&1; then
+                RCLONE_READY=1
+            else
+                warn "could not create/access the rclone target: $target"
+            fi
+        else
+            RCLONE_READY=1
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------- config file
+
+write_config() {
+    if [ ! -f "$INSTALL_DIR/config.json" ]; then
+        DDM_DETECTED_REMOTE="$REMOTE" DDM_REMOTE_ROOT="$REMOTE_ROOT" "$PYTHON_BIN" - \
+            "$INSTALL_DIR/config.example.json" "$INSTALL_DIR/config.json" <<'PY'
+import json
+import os
+import stat
+import sys
+
+example, target = sys.argv[1], sys.argv[2]
+with open(example, "r", encoding="utf-8") as fh:
+    config = json.load(fh)
+config.setdefault("rclone", {})["remote"] = os.environ.get("DDM_DETECTED_REMOTE", "gdrive:")
+config["rclone"]["root"] = os.environ.get("DDM_REMOTE_ROOT", "Docker-Images")
+with open(target, "w", encoding="utf-8") as fh:
+    json.dump(config, fh, indent=2)
+    fh.write("\n")
+os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+PY
+        say "  config : $INSTALL_DIR/config.json (created)"
+    else
+        say "  config : keeping existing $INSTALL_DIR/config.json"
+    fi
+}
+
+print_config_help() {
+    local effective_remote effective_root
+    effective_remote="$("$PYTHON_BIN" - "$INSTALL_DIR/config.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))["rclone"].get("remote", ""))
+PY
+)"
+    effective_root="$("$PYTHON_BIN" - "$INSTALL_DIR/config.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))["rclone"].get("root", ""))
+PY
+)"
+    say ""
+    say "Configuration:"
+    say "  file        : $INSTALL_DIR/config.json"
+    say "  rclone bin  : $RCLONE_BIN"
+    say "  remote      : ${effective_remote:-<not set>}"
+    say "  remote root : ${effective_root:-<empty>}"
+    say "  cloud path  : ${effective_remote}${effective_root}/<environment>/<version>/"
+    say ""
+    say "Change cloud storage by editing these keys:"
+    say "  \"rclone\": { \"remote\": \"gdrive:\", \"root\": \"Docker-Images\" }"
+    say ""
+    if [ "$RCLONE_READY" -eq 1 ]; then
+        say "Remote check: ${effective_remote}${effective_root} is reachable."
+    else
+        say "If the remote is not ready:"
+        say "  1. Install rclone:  https://rclone.org/install/"
+        say "  2. Configure it:    rclone config"
+        say "  3. Edit:            $INSTALL_DIR/config.json"
+        say "  4. Test it:         $RCLONE_BIN lsd ${effective_remote:-gdrive:}"
+    fi
+    say ""
+    say "Optional client-side encryption (rclone crypt):"
+    say "  rclone config create gdrive-crypt crypt remote '${effective_remote}${effective_root}'"
+    say "  then set \"remote\": \"gdrive-crypt:\", \"root\": \"\" in config.json"
+}
+
+# ---------------------------------------------------------------- shell rc
+
+path_export_line() {
+    if [ "$BIN_DIR" = "$HOME/.local/bin" ]; then
+        printf '%s\n' 'export PATH="$HOME/.local/bin:$PATH"'
+    else
+        printf 'export PATH="%s:$PATH"\n' "$BIN_DIR"
+    fi
+}
+
+update_shell_rc() {
+    local line
+    line="$(path_export_line)"
+    if [ "$EDIT_BASHRC" -ne 1 ]; then
+        say ""
+        say "Skipped shell rc update. Add this to $BASHRC manually:"
+        say "  # Docker Drive Environment Manager"
+        say "  $line"
+        return 0
+    fi
+
+    local rc="$BASHRC"
+    mkdir -p "$(dirname "$rc")"
+    touch "$rc"
+    if grep -qF "$BIN_DIR" "$rc" 2>/dev/null; then
+        say ""
+        say "PATH already contains $BIN_DIR in $rc"
+        return 0
+    fi
+    local backup="$rc.docker-drive.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -p "$rc" "$backup"
+    {
+        printf '\n# Docker Drive Environment Manager\n'
+        printf '%s\n' "$line"
+    } >> "$rc"
+    say ""
+    say "Shell integration:"
+    say "  updated : $rc"
+    say "  backup  : $backup"
+    say "  apply   : source $rc   (or open a new terminal)"
+}
+
+remove_shell_rc_block() {
+    local rc="$BASHRC"
+    [ -f "$rc" ] || return 0
+    if ! grep -q '# Docker Drive Environment Manager' "$rc" 2>/dev/null; then
+        return 0
+    fi
+    cp -p "$rc" "$rc.docker-drive-uninstall.bak.$(date +%Y%m%d-%H%M%S)"
+    "$PYTHON_BIN" - "$rc" "$BIN_DIR" <<'PY'
+import os
+import sys
+
+path, bin_dir = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+result = []
+skip_next = False
+for line in lines:
+    if skip_next:
+        skip_next = False
+        if "export PATH=" in line and bin_dir in line:
+            continue
+    if line.strip() == "# Docker Drive Environment Manager":
+        skip_next = True
+        continue
+    result.append(line)
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(result).rstrip("\n") + "\n")
+PY
+    say "  cleaned : $rc"
+}
+
+# ---------------------------------------------------------------- install
 
 install_app() {
     install_dependencies
@@ -243,7 +528,6 @@ install_app() {
     mkdir -p "$INSTALL_DIR" "$BIN_DIR"
     chmod 700 "$INSTALL_DIR" 2>/dev/null || true
 
-    # Copy source, never overwriting an existing config.json.
     (cd "$src" && tar \
         --exclude='./.git' \
         --exclude='./config.json' \
@@ -256,36 +540,9 @@ install_app() {
     chmod 644 "$INSTALL_DIR/config.example.json" 2>/dev/null || true
     chmod 755 "$INSTALL_DIR/docker_drive.py" 2>/dev/null || true
 
-    # Generate config.json from the example, detecting the first rclone remote.
-    if [ ! -f "$INSTALL_DIR/config.json" ]; then
-        local detected_remote=""
-        if command -v rclone >/dev/null 2>&1; then
-            detected_remote="$(rclone listremotes 2>/dev/null | head -n 1 || true)"
-        fi
-        detected_remote="${detected_remote:-gdrive:}"
-        DDM_DETECTED_REMOTE="$detected_remote" "$PYTHON_BIN" - \
-            "$INSTALL_DIR/config.example.json" "$INSTALL_DIR/config.json" <<'PY'
-import json
-import os
-import stat
-import sys
+    setup_rclone
+    write_config
 
-example, target = sys.argv[1], sys.argv[2]
-with open(example, "r", encoding="utf-8") as fh:
-    config = json.load(fh)
-config.setdefault("rclone", {})["remote"] = os.environ.get("DDM_DETECTED_REMOTE", "gdrive:")
-config["rclone"]["root"] = "Docker-Images"
-with open(target, "w", encoding="utf-8") as fh:
-    json.dump(config, fh, indent=2)
-    fh.write("\n")
-os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
-print(f"  config : {target} (remote {config['rclone']['remote']}, root {config['rclone']['root']})")
-PY
-    else
-        say "  config : keeping existing $INSTALL_DIR/config.json"
-    fi
-
-    # Install command entry points.
     local cmd
     for cmd in "${COMMANDS[@]}"; do
         [ -f "$INSTALL_DIR/bin/$cmd" ] || err "installer payload is missing bin/$cmd"
@@ -293,7 +550,8 @@ PY
         chmod 755 "$BIN_DIR/$cmd"
     done
 
-    # Verify the payload.
+    update_shell_rc
+
     "$PYTHON_BIN" -m py_compile "$INSTALL_DIR/docker_drive.py" \
         || err "python compilation check failed"
     "$BIN_DIR/dpush" --help >/dev/null 2>&1 \
@@ -304,25 +562,22 @@ PY
     for cmd in "${COMMANDS[@]}"; do
         say "  $BIN_DIR/$cmd"
     done
-    say ""
+
+    print_config_help
+
     say "Next steps:"
-    if command -v rclone >/dev/null 2>&1; then
-        say "  1. Confirm your rclone remote and edit $INSTALL_DIR/config.json if needed."
-        say "     Test it with: rclone lsd <remote>:"
+    if [ "$EDIT_BASHRC" -eq 1 ]; then
+        say "  1. source $BASHRC"
     else
-        say "  1. Install rclone, configure a remote, then edit $INSTALL_DIR/config.json."
+        say "  1. Add the PATH line shown above to $BASHRC, then run: source $BASHRC"
     fi
-    say "  2. Add this to ~/.bashrc if $BIN_DIR is not already in PATH:"
-    say ""
-    say "     # Docker Drive Environment Manager"
-    if [ "$BIN_DIR" = "$HOME/.local/bin" ]; then
-        say "     export PATH=\"\$HOME/.local/bin:\$PATH\""
+    say "  2. Verify Docker:  docker info"
+    if [ "$RCLONE_READY" -eq 1 ]; then
+        say "  3. Start using it: dpush <container>:<tag>"
     else
-        say "     export PATH=\"$BIN_DIR:\$PATH\""
+        say "  3. Set up rclone as shown above"
+        say "  4. Start using it: dpush <container>:<tag>"
     fi
-    say ""
-    say "  3. Reload your shell: source ~/.bashrc"
-    say "  4. Run: dpush <container>:<tag>"
 }
 
 uninstall_app() {
@@ -334,6 +589,7 @@ uninstall_app() {
             say "  removed $BIN_DIR/$cmd"
         fi
     done
+    remove_shell_rc_block
     if [ -f "$INSTALL_DIR/config.json" ]; then
         local backup="$HOME/docker-drive-config-$(date +%Y%m%d-%H%M%S).json"
         cp -p "$INSTALL_DIR/config.json" "$backup"
