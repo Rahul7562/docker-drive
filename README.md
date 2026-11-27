@@ -1,5 +1,9 @@
 # Docker Drive Environment Manager
 
+[![tests](https://github.com/Rahul7562/docker-drive/actions/workflows/test.yml/badge.svg)](https://github.com/Rahul7562/docker-drive/actions/workflows/test.yml)
+[![release](https://img.shields.io/github/v/release/Rahul7562/docker-drive)](https://github.com/Rahul7562/docker-drive/releases)
+[![license: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Commit Docker containers into versioned images, stream them and their persistent
 data to Google Drive with [rclone](https://rclone.org/), verify every artifact,
 and then safely remove local resources to keep disk usage minimal.
