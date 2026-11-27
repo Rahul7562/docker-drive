@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Docker Drive Environment Manager entry point.
+set -euo pipefail
+DDM_HOME="${DOCKER_DRIVE_HOME:-@INSTALL_DIR@}"
+DDM_PYTHON="${DOCKER_DRIVE_PYTHON:-python3}"
+exec "$DDM_PYTHON" "$DDM_HOME/docker_drive.py" dstatus "$@"

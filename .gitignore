@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local runtime data
+config.json
+*.log
+locks/
+instances/
+tmp/
+tests/results/*.log
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "rclone": {
+    "remote": "gdrive:",
+    "root": "Docker-Images",
+    "config_path": "~/.config/rclone/rclone.conf",
+    "transfers": 4,
+    "checkers": 8,
+    "retries": 3,
+    "retry_delay_seconds": 3,
+    "timeout_seconds": 0,
+    "extra_flags": []
+  },
+  "compression": {
+    "program": "auto",
+    "level": 1,
+    "threads": 0
+  },
+  "docker": {
+    "helper_image": "debian:trixie",
+    "stop_timeout_seconds": 30,
+    "commit_no_pause": true,
+    "container_label_prefix": "com.docker-drive"
+  },
+  "restore": {
+    "port_conflict": "fail",
+    "instance_separator": "--"
+  },
+  "cleanup": {
+    "delete_binds": false,
+    "protected_paths": []
+  },
+  "verification": {
+    "verify_gzip": true,
+    "verify_staging": false
+  },
+  "ui": {
+    "progress": true
+  }
+}
