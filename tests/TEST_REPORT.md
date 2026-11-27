@@ -56,7 +56,7 @@ volume/bind detection.
 | 2 | Install packages/create files | **PASS** | `less`, `attr`, `acl` installed; files in `/root` |
 | 3 | Attach named volume | **PASS** | `ddmvol-ddmtest140548-named:/data/named` |
 | 4 | Attach anonymous volume | **PASS** | random-name volume at `/data/anon` |
-| 5 | Attach bind workspace | **PASS** | `/home/rahul/ddm-e2e/work-...:/workspace` |
+| 5 | Attach bind workspace | **PASS** | `~/test-projects/work-...:/workspace` |
 | 6 | Populate all storage | **PASS** | files, dirs, symlink, hardlink, ACL, xattr, 1234:2345 ownership, 2020 timestamp |
 | 7 | Push `0.0.1` | **PASS** | 63.22 MiB uploaded; complete marker + latest published |
 | 8 | Verify uploaded archives | **PASS** | staged read-back, size checks, final SHA-256 + gzip; `dverify` verified 7 components |
