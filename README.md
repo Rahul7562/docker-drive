@@ -8,6 +8,12 @@ Commit Docker containers into versioned images, stream them and their persistent
 data to Google Drive with [rclone](https://rclone.org/), verify every artifact,
 and then safely remove local resources to keep disk usage minimal.
 
+Why / Use Cases
+	• Free up disk space on low-storage VPS/cloud VMs by offloading idle containers to Google Drive.
+	• Export Docker images (docker save) and persistent volumes without needing a paid container registry (Docker Hub, ECR, GAR).
+	• Migrate stateful containers between servers with full port, env, and volume fidelity.
+
+
 It provides five commands:
 
 | Command | Purpose |
