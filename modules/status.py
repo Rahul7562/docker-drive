@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 import os
-from typing import Any
-
 from . import util
-from .docker_manager import DockerManager
+from . import runtime as runtime_mod
 from .rclone_manager import RcloneManager
-from .version_manager import (
-    CloudStore, parse_pull_target, parse_target, validate_env, validate_tag,
-)
+from .version_manager import CloudStore, parse_pull_target, validate_env
 
 
 def cmd_list(args, config) -> int:
@@ -90,46 +86,74 @@ def _parse_size(value: str | None) -> int:
         return 0
 
 
-def cmd_status(args, config) -> int:
-    docker = DockerManager(config)
-    rclone = RcloneManager(config)
-    docker_ok = True
-    cloud_ok = True
+def _print_containers(docker, config) -> None:
     try:
-        docker.daemon_ok()
+        containers = docker.inspect_all_containers()
     except Exception as exc:
-        docker_ok = False
-        print(f"Docker: unavailable ({exc})")
+        print(f"  container listing failed: {exc}")
+        return
+    if not containers:
+        print("  (none)")
+        return
+    print(f"  {'NAME':<32} {'STATE':<12} {'ENV':<14} {'VERSION':<14} IMAGE")
+    for c in sorted(containers, key=lambda x: docker.container_name(x)):
+        name = docker.container_name(c)
+        state = (c.get("State") or {}).get("Status", "?")
+        labels = (c.get("Config") or {}).get("Labels") or {}
+        env = labels.get(config.label_env, "-")
+        version = labels.get(config.label_version, "-")
+        image = (c.get("Config") or {}).get("Image", "")
+        print(f"  {name:<32} {state:<12} {env:<14} {version:<14} {image}")
+        if labels.get(config.label_instance):
+            for m in c.get("Mounts") or []:
+                src = m.get("Name") if m.get("Type") == "volume" else m.get("Source")
+                print(f"      {m.get('Type'):<7} {m.get('Destination'):<24} {src}")
+
+
+def cmd_status(args, config) -> int:
+    primary = None
+    primary_error = None
+    try:
+        primary = runtime_mod.detect_runtime(config, preference=getattr(args, "runtime", None))
+    except util.AppError as exc:
+        primary_error = exc
+        primary = runtime_mod.detect_runtime(config, require=False)
+
+    if primary is None:
+        print(f"Runtime: unavailable ({primary_error.message if primary_error else 'none'})")
+    else:
+        forced = " (forced)" if primary.forced else ""
+        print(f"Runtime: {primary.label()}{forced}")
+        print(f"  detected: {primary.probe_report()}")
+
+    other = None
+    if primary is not None:
+        for name in ("docker", "udocker"):
+            if name == primary.name:
+                continue
+            alt = runtime_mod.detect_runtime(config, preference=name, require=False)
+            if alt is not None:
+                other = alt
+                break
+
+    rclone = RcloneManager(config)
+    cloud_ok = True
     try:
         rclone.check(create_root=False)
     except Exception as exc:
         cloud_ok = False
         print(f"Cloud:  unavailable ({exc})")
 
-    containers = []
-    if docker_ok:
-        try:
-            containers = docker.inspect_all_containers()
-        except Exception as exc:
-            print(f"Docker inspect failed: {exc}")
-
     print("\nLOCAL CONTAINERS")
-    if not containers:
-        print("  (none)")
+    if primary is not None:
+        _print_containers(primary.manager, config)
     else:
-        print(f"  {'NAME':<32} {'STATE':<12} {'ENV':<14} {'VERSION':<14} IMAGE")
-        for c in sorted(containers, key=lambda x: docker.container_name(x)):
-            name = docker.container_name(c)
-            state = (c.get("State") or {}).get("Status", "?")
-            labels = (c.get("Config") or {}).get("Labels") or {}
-            env = labels.get(config.label_env, "-")
-            version = labels.get(config.label_version, "-")
-            image = (c.get("Config") or {}).get("Image", "")
-            print(f"  {name:<32} {state:<12} {env:<14} {version:<14} {image}")
-            if labels.get(config.label_instance):
-                for m in c.get("Mounts") or []:
-                    src = m.get("Name") if m.get("Type") == "volume" else m.get("Source")
-                    print(f"      {m.get('Type'):<7} {m.get('Destination'):<24} {src}")
+        print("  (no usable runtime)")
+
+    if other is not None:
+        print(f"\nOTHER RUNTIME ({other.label()})")
+        print(f"  detected: {other.probe_report()}")
+        _print_containers(other.manager, config)
 
     print("\nCLOUD VERSIONS")
     if cloud_ok:
@@ -148,18 +172,19 @@ def cmd_status(args, config) -> int:
         print("  (unavailable)")
 
     print("\nLOCAL STORAGE")
-    if docker_ok:
+    if primary is not None:
         try:
-            df = docker.system_df()
+            df = primary.manager.system_df()
             for key in ("images", "containers", "local volumes", "build cache"):
                 item = df.get(key)
                 if item:
-                    print(f"  {key.title():<15} {item.get('TotalCount','?'):>4} item(s)  {item.get('Size','?'):>12}  reclaimable {item.get('Reclaimable','?')}")
-            root = docker.docker_root()
+                    size = item.get("Size", "?")
+                    print(f"  {key.title():<15} {item.get('TotalCount','?'):>4} item(s)  {str(size):>12}")
+            root = primary.manager.storage_root()
             usage = util.disk_usage(root)
             print(f"  {root:<40} {util.format_bytes(usage.used):>10} used / {util.format_bytes(usage.total):>10}  ({util.format_bytes(usage.free)} free)")
         except Exception as exc:
-            print(f"  (Docker usage unavailable: {exc})")
+            print(f"  ({primary.name} usage unavailable: {exc})")
     try:
         usage = util.disk_usage(os.getcwd())
         print(f"  {os.getcwd():<40} {util.format_bytes(usage.used):>10} used / {util.format_bytes(usage.total):>10}  ({util.format_bytes(usage.free)} free)")

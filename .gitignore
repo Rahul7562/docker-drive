@@ -11,7 +11,7 @@ config.json
 locks/
 instances/
 tmp/
-tests/results/*.log
+tests/results/
 
 # Editors / OS
 .DS_Store

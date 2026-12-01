@@ -4,18 +4,28 @@
 [![release](https://img.shields.io/github/v/release/Rahul7562/docker-drive)](https://github.com/Rahul7562/docker-drive/releases)
 [![license: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Commit Docker containers into versioned images, stream them and their persistent
-data to Google Drive with [rclone](https://rclone.org/), verify every artifact,
-and then safely remove local resources to keep disk usage minimal.
+Back up containers into versioned, runtime-independent images, stream them and
+their persistent data to Google Drive with [rclone](https://rclone.org/), verify
+every artifact, and then safely remove local resources to keep disk usage
+minimal.
+
+Docker-Drive works with **Docker Engine** and **[uDocker](https://github.com/indigo-dc/udocker)**
+(the rootless container tool for restricted environments). The runtime is
+detected automatically: Docker is preferred when it is installed, accessible
+and operational; otherwise uDocker is used. Backups move freely in all four
+directions: Docker → Docker, Docker → uDocker, uDocker → Docker and
+uDocker → uDocker.
 
 Why / Use Cases
 
 	• Free up disk space on low-storage VPS/cloud VMs by offloading idle containers to Google Drive.
-	• Export Docker images (docker save) and persistent volumes without needing a paid container registry (Docker Hub, ECR, GAR).
-	• Migrate stateful containers between servers with full port, env, and volume fidelity.
+	• Export container images and persistent volumes without a paid registry (Docker Hub, ECR, GAR).
+	• Migrate stateful containers between servers with full port, env, volume and configuration fidelity.
+	• Save and restore environments in restricted environments such as Kaggle notebooks,
+	  HPC clusters and shared servers where Docker is unavailable but uDocker works without root.
 
 
-It provides five commands:
+It provides five commands (unchanged):
 
 | Command | Purpose |
 |---|---|
@@ -37,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install
 
 The installer is fully automated:
 
-- checks Python 3.8+, `tar`, `gzip`, and optionally Docker, rclone and pigz;
+- checks Python 3.8+, `tar`, `gzip`, and optionally Docker, uDocker, rclone and pigz;
 - installs the application to `~/.local/share/docker-drive`;
 - creates the `dpush`, `dpull`, `dlist`, `dverify` and `dstatus` commands in
   `~/.local/bin`;
@@ -117,6 +127,7 @@ Other useful keys:
 | Option | Meaning |
 |---|---|
 | `--with-deps` | Install missing Docker/rclone/pigz with the system package manager. |
+| `--with-udocker` | Install uDocker (rootless) under `~/.local/share` when no operational runtime is present. |
 | `--remote NAME:` | Use this rclone remote instead of auto-detection. |
 | `--remote-root PATH` | Remote directory, default `Docker-Images`. |
 | `--configure-rclone` | Run `rclone config` if no remote is configured. |
@@ -145,28 +156,58 @@ On a fresh machine you can let the installer install missing tools with
 `apt-get`, `dnf`, `yum`, `pacman`, `zypper` or `apk`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --with-deps
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --with-deps --with-udocker
 ```
 
 This may ask for `sudo`. It installs Docker, rclone, pigz and the basic archive
-tools when they are missing, and tries to enable the Docker service. Cloud
-credentials are never configured automatically; run `rclone config` yourself.
+tools when they are missing, and tries to enable the Docker service. uDocker is
+user-local (not a distribution package); the installer detects it and prints
+the official install command when no runtime is operational. Cloud credentials
+are never configured automatically; run `rclone config` yourself.
 
 ### Requirements
 
 | Requirement | Needed for |
 |---|---|
 | Linux with Python 3.8+ | application orchestration |
-| Docker Engine | `dpush` / `dpull` |
+| Docker Engine **or** uDocker | `dpush` / `dpull` (one operational runtime) |
 | rclone with a configured remote | cloud storage |
 | `tar`, `gzip` (or `pigz`) | streaming archives |
-| GNU tar helper image (`debian:trixie`) | ACL/xattr/sparse preservation |
+| GNU tar helper image (`debian:trixie`) | Docker ACL/xattr/sparse preservation |
+| GNU tar on the host | uDocker ACL/xattr/sparse preservation |
 
-The helper image can be pulled manually if it is not present:
+`docker info` must succeed for Docker to be selected. If Docker is installed but
+the daemon is not reachable, uDocker is used instead. A forced runtime
+(`--runtime docker|udocker`) never falls back silently.
+
+Docker helper image (pull once if it is not present):
 
 ```bash
 docker pull debian:trixie
 ```
+
+uDocker installation (no root required):
+
+```bash
+curl -fsSL https://github.com/indigo-dc/udocker/releases/latest/download/udocker-1.3.17.tar.gz \
+  | tar xz -C "$HOME/.local/share"
+cd "$HOME/.local/share/udocker-1.3.17"
+python3 ./udocker/maincmd.py install          # downloads the rootless tools (proot)
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/udocker" <<'EOF'
+#!/usr/bin/env bash
+exec python3 "$HOME/.local/share/udocker-1.3.17/udocker/maincmd.py" "$@"
+EOF
+chmod +x "$HOME/.local/bin/udocker"
+```
+
+or let the installer do it: `./install.sh --with-udocker`.
+
+Any recent uDocker 1.2/1.3 release uses the same CLI surface. The implementation
+is tested with **uDocker 1.3.17** (PRoot); 1.2 was not executed in this
+repository. uDocker is user-local and not a distribution package, so the
+installer only installs it when explicitly asked (`--with-udocker`); otherwise
+it detects it and explains how to install it.
 
 ### Manual install
 
@@ -210,6 +251,9 @@ The uninstaller removes the command entry points, the PATH block it added to
 
 ## Quick start
 
+The same commands work on Docker and uDocker hosts; nothing changes in normal
+usage. Use `dstatus` to see which runtime was selected.
+
 ```bash
 # 1. Back up a container as version 0.0.1
 dpush env-1:0.0.1
@@ -223,7 +267,10 @@ cd ~/projects
 dpull env-1:latest
 
 # 3. Work inside the restored instance
-docker exec -it env-1--latest bash
+docker exec -it env-1--latest bash      # Docker host
+# or, on a uDocker host (the exact name is printed by dpull):
+./env-1--latest/start.sh --foreground
+udocker run --nobanner env-1--latest bash
 
 # 4. Save the next version
 dpush env-1:0.0.2 --from env-1--latest
@@ -238,7 +285,8 @@ dpush env-1:0.0.2 --from env-1--latest --keep-local
 
 ### `dpush`
 
-1. Parses `<container>:<tag>` and validates Docker, rclone and the target.
+1. Parses `<container>:<tag>`, detects the runtime (Docker preferred, uDocker
+   otherwise) and validates rclone and the target.
 2. Selects the source container (explicit `--from`, or the only eligible one).
 3. Inspects the container configuration and **every mount**. Unsupported mounts
    fail before the container is stopped.
@@ -246,8 +294,11 @@ dpush env-1:0.0.2 --from env-1--latest --keep-local
 5. Stops the container gracefully and commits it to
    `docker-drive/<env>:<tag>`.
 6. Streams the image directly to Google Drive:
-   `docker save | pigz | rclone rcat`.
-7. Streams every volume/bind through a root GNU-tar helper.
+   - Docker: `docker save | pigz | rclone rcat` (native format);
+   - uDocker: `portable-image-producer | pigz | rclone rcat` where the
+     producer tars the container rootfs into a Docker/uDocker-loadable image.
+7. Streams every volume/bind through GNU tar (root helper on Docker, host tar
+   on uDocker).
 8. Uploads `container-config.json`, `manifest.json` and `checksums.sha256`.
 9. Copies staging to the final version directory (server-side).
 10. Independently downloads every published artifact and verifies size,
@@ -266,15 +317,111 @@ verification, and `latest` is never updated after a failure.
    port conflicts.
 4. Creates an isolated directory in the current working directory:
    `<env>--<ref>/`.
-5. Streams the image through `rclone cat | gunzip | docker load`, verifying
-   SHA-256 while streaming.
+5. Streams the image through `rclone cat | gunzip | docker load` (or through
+   the platform transcoder into `udocker load -`), verifying SHA-256 while
+   streaming. Existing uDocker images are reused only after their content is
+   verified against the manifest; broken tags are removed and reloaded.
 6. Extracts volume and bind archives into the instance directory, verifying
    SHA-256 while streaming.
-7. Reconstructs the configuration, creates the container and starts it.
-8. Reports the running state, or the actual exit code if it does not run.
+7. Reconstructs the configuration, creates the container and starts it
+   (`docker start`, or a detached `udocker run` on uDocker).
+8. Reports the running state, or the actual exit code/launcher if it does not
+   run.
 
 The container is never started until all required data is restored and
 verified.
+
+---
+
+---
+
+## Runtime detection and interoperability
+
+### Selection rules
+
+1. `docker info` succeeds → **Docker** is used.
+2. Docker is missing, not accessible, or its daemon is down → **uDocker**
+   is used when `udocker version` and `udocker ps` succeed.
+3. Neither is operational → a single error lists why both failed.
+4. `--runtime docker|udocker` (or `DOCKER_DRIVE_RUNTIME`, or
+   `runtime.preference` in `config.json`) forces one runtime and **never**
+   falls back. If a forced runtime disappears mid-operation, the command
+   fails; it is not retried on the other runtime.
+
+The selected runtime is recorded in the backup manifest (`runtime` block) and
+shown by `dpush`, `dpull` and `dstatus`. A backup is always restored into the
+runtime selected on the restoring host, regardless of which runtime created it.
+
+### The four supported workflows
+
+| Source runtime | Target runtime | Image archive | Verified in this repository |
+|---|---|---|---|
+| Docker | Docker | native `docker save` (unchanged v1 behaviour) | yes (`tests/integration_test.py`) |
+| Docker | uDocker | transcoded on the fly to a flat OCI layout uDocker can load | yes (`tests/runtime_matrix_test.py`) |
+| uDocker | Docker | portable single-layer Docker/OCI archive (`ddm-image-1`) | yes |
+| uDocker | uDocker | same portable archive | yes |
+
+Modern Docker (25+) writes an OCI image index that contains a **nested**
+multi-platform index. uDocker 1.3.17 cannot load that nested layout, so
+`dpull --runtime udocker` streams the archive through a transcoder that
+selects the correct platform manifest and writes a flat OCI index. Old
+docker-save archives (legacy `manifest.json`) are passed through and, when
+needed, get the legacy `repositories` file uDocker requires. Transcoding is
+streaming; it never writes a full-sized temporary archive.
+
+### Portable image archives (`ddm-image-1`)
+
+`dpush` on uDocker builds a single-layer image archive from the container
+root filesystem:
+
+```text
+manifest.json                 [{Config, RepoTags, Layers}]
+<config-sha256>.json          image config (env, cmd, entrypoint, workdir, labels, diff_ids)
+<layer-id>/layer.tar          uncompressed rootfs tar
+<layer-id>/VERSION            "1.0"
+<layer-id>/json               {"id": "<layer-id>"}
+repositories                  {repo: {tag: layer-id}}
+```
+
+Both `docker load` and `udocker load` accept this format. The layer is streamed
+with GNU tar (`--numeric-owner --acls --xattrs --sparse`), and the outer tar is
+written with the exact member size computed by a counting pass, so **no
+full-sized temporary archive is created**. The layer SHA-256 (Docker's
+`diff_id`) and the config SHA-256 are recorded and verified after loading.
+
+Restore verification is content-based: the loaded image's `RootFS`/`diff_ids`
+must match the recorded layer digest and its `Env`/`Cmd`/`Entrypoint`/
+`WorkingDir`/`User`/`Labels` projection must match the recorded fingerprint.
+Old v1 manifests keep using the strict committed image-ID check on Docker.
+
+### What uDocker cannot represent
+
+uDocker has no named volumes, container networks, port registry, restart
+policies, resource limits, health checks, capabilities, devices, read-only
+binds or persistent mount registry. These are never silently applied or
+discarded:
+
+- known limits are printed before the restore and summarised as
+  `NOT RESTORED` information;
+- volumes that were restored *into* uDocker become bind-mounted directories,
+  so the data is fully preserved and can be backed up again (they are restored
+  as ordinary bind mounts when the next pull target is Docker);
+- a read-only mount that cannot be made read-only under uDocker is still
+  mounted with its data intact, and the lost read-only flag is reported;
+- `dpush` on uDocker reads its mount list from the docker-drive restore
+  metadata stored with the container. uDocker itself does not persist
+  `-v`/`-e`/`--user`/`--workdir` options passed to `udocker run`. Use
+  `--mount HOST:CONTAINER[:ro]` to include external binds that have no
+  metadata.
+
+### uDocker container names
+
+uDocker rejects `/`, `.`, spaces and brackets in name aliases. Restored
+instances therefore use the same directory name as on Docker
+(`env-1--0.0.1`) but the uDocker name replaces those characters with `_` and
+appends a short hash to prevent collisions, for example
+`env-1--0_0_1-ff56b9`. `--from env-1--0.0.1` still works because the logical
+instance name is stored in the instance metadata.
 
 ---
 
@@ -307,6 +454,8 @@ dpush env-1:0.0.4 --dry-run
 | `--compression-level 1-9` | Override the configured gzip/pigz level. |
 | `--lock-timeout SECONDS` | How long to wait for the per-environment local lock (default 60). |
 | `--no-progress` | Disable transfer progress output. |
+| `--runtime docker\|udocker` | Force the container runtime for this command (default: auto-detect). |
+| `--mount HOST:CONTAINER[:ro]` | uDocker only: explicitly include a bind mount that uDocker does not track. Repeatable. Rejected on Docker (mounts are discovered automatically). |
 | `--help` | Show help. |
 
 ### Source selection rules
@@ -416,6 +565,8 @@ dpull env-1:0.0.2 --port 18080:80
 | `--allow-devices` | Restore device mappings after review. |
 | `--allow-privileged` | Restore privileged mode, dangerous capabilities or weak security options after review. |
 | `--allow-platform-mismatch` | Allow a backup built for another platform (requires binfmt/QEMU). |
+| `--replace-incomplete` | Remove a local restore directory left by an interrupted `dpull` (only when its marker says `install_status: incomplete` and no container owns it). |
+| `--runtime docker\|udocker` | Force the container runtime for this command (default: auto-detect). |
 | `--lock-timeout SECONDS` | Local environment lock wait. |
 | `--no-progress` | Disable transfer progress output. |
 | `--help` | Show help. |
@@ -431,6 +582,17 @@ dpull env-1:0.0.2 --port 18080:80
 Multiple versions can run at the same time. Each has its own container,
 writable filesystem, volumes, bind data, network and metadata.
 
+On uDocker the instance directory keeps this name; the uDocker container alias
+uses `_` instead of `.` plus a short hash (see *uDocker container names*). The
+`start.sh` launcher in the instance directory always prints the exact name.
+
+When `dpull` runs on uDocker it creates the container and, by default, starts
+it detached (like `docker start`) with the preserved environment, working
+directory, command, entrypoint, user and mounts. Set
+`runtime.udocker_start_on_restore` to `false` to only create it. Exit code 5
+means the process exited immediately (for example an interactive shell without
+a TTY); the launcher and `run.log` are still available.
+
 ### Restored layout
 
 ```text
@@ -444,16 +606,23 @@ writable filesystem, volumes, bind data, network and metadata.
 ├── container-config.json
 ├── checksums.sha256
 ├── complete.json
-├── docker-compose.yml
+├── docker-compose.yml        # Docker restores only (documentation)
+├── start.sh                  # uDocker restores only (mode 0700; may contain env values)
+├── run.log                   # uDocker restores only
 └── .docker-drive-instance.json
 ```
 
-- Named/anonymous volumes are restored as bind-backed local Docker volumes
-  under `volumes/`, so data is directly visible while named-volume semantics
+- On Docker, named/anonymous volumes are restored as bind-backed local Docker
+  volumes under `volumes/`, so data is directly visible while volume semantics
   are preserved.
+- On uDocker, volume data is restored under `volumes/` and bind-mounted at the
+  original container paths.
 - Bind directory mounts are restored under `binds/<name>/`.
 - Bind file mounts are restored under `binds/<name>/<file>`.
 - Original absolute host paths are never written during restore.
+- `.docker-drive-instance.json` is written with `install_status: incomplete`
+  before any data is restored and updated to `complete` only after the
+  container is created; `--replace-incomplete` recovers from a killed pull.
 
 ### Example output
 
@@ -612,6 +781,9 @@ dstatus
 Example:
 
 ```text
+Runtime: Docker 29.10.1
+  detected: docker: available (29.10.1); udocker: available (1.3.17)
+
 LOCAL CONTAINERS
   NAME                             STATE        ENV            VERSION        IMAGE
   env-1--0.0.1                     running      env-1          0.0.1          docker-drive/env-1:0.0.1
@@ -701,6 +873,7 @@ environment sequentially.
 ```bash
 dpush env-1:0.0.4 --dry-run
 dpull env-1:latest --dry-run
+dpush env-1:0.0.4 --dry-run --runtime udocker   # inspect a uDocker source
 ```
 
 Dry runs validate everything and print the plan without stopping containers,
@@ -759,7 +932,18 @@ App-owned restore instance directories are deleted automatically on the next
 successful push, including their `binds/` and `volumes/` contents.
 
 Named and anonymous Docker volumes are deleted when no other container uses
-them. Shared volumes are retained and reported.
+them. Shared volumes are retained and reported. uDocker has no named volumes;
+its volume data lives in app-owned instance directories and is removed with
+them.
+
+Safety rules that apply on both runtimes:
+
+- an app-owned instance directory is auto-deleted only when it lives under
+  `$HOME` (instances restored elsewhere are retained and reported);
+- a bind path is never deleted if a protected path is nested inside it;
+- a uDocker container is removed only after the backup is published and
+  verified; its instance directory and bind data follow the same rules as
+  Docker.
 
 ### Cleanup failure
 
@@ -792,6 +976,9 @@ Example:
     "checkers": 8,
     "retries": 3,
     "retry_delay_seconds": 3,
+    "retry_max_delay_seconds": 60,
+    "low_level_retries": 10,
+    "chunk_size": "",
     "timeout_seconds": 0,
     "extra_flags": []
   },
@@ -800,10 +987,23 @@ Example:
     "level": 1,
     "threads": 0
   },
+  "runtime": {
+    "preference": "auto",
+    "detect_timeout_seconds": 20,
+    "docker_bin": "",
+    "udocker_bin": "",
+    "udocker_python": "",
+    "udocker_start_on_restore": true
+  },
   "docker": {
     "helper_image": "debian:trixie",
     "stop_timeout_seconds": 30,
     "container_label_prefix": "com.docker-drive"
+  },
+  "udocker": {
+    "tar_bin": "tar",
+    "tar_flags": [],
+    "stop_timeout_seconds": 30
   },
   "restore": {
     "port_conflict": "fail",
@@ -815,7 +1015,11 @@ Example:
   },
   "verification": {
     "verify_gzip": true,
-    "verify_staging": false
+    "verify_staging": false,
+    "verify_image_content": true
+  },
+  "io": {
+    "chunk_size_mb": 4
   },
   "ui": {
     "progress": true
@@ -829,17 +1033,28 @@ Example:
 | `rclone.root` | directory inside the remote |
 | `rclone.config_path` | rclone config file; leave empty for the default |
 | `rclone.transfers` / `checkers` | server-side copy concurrency |
-| `rclone.retries` | upload attempts for streaming failures |
-| `rclone.extra_flags` | extra flags added to every rclone call |
+| `rclone.retries` | upload attempts for streaming failures and rclone's own `--retries` |
+| `rclone.retry_delay_seconds` / `retry_max_delay_seconds` | exponential retry backoff (with jitter) |
+| `rclone.low_level_retries` | rclone `--low-level-retries` for chunk/network errors |
+| `rclone.chunk_size` | optional `--drive-chunk-size` (e.g. `"64M"`; empty = rclone default) |
+| `rclone.extra_flags` | extra flags added to **every** rclone call (image, volumes, binds, metadata, verification, listing) |
 | `compression.program` | `auto`, `gzip` or `pigz` |
 | `compression.level` | 1 (fast) to 9 (smallest) |
 | `compression.threads` | pigz threads; 0 = automatic |
+| `runtime.preference` | `auto`, `docker` or `udocker` |
+| `runtime.docker_bin` / `udocker_bin` | explicit executables (env overrides win) |
+| `runtime.udocker_python` | interpreter for a `udocker.py` installation |
+| `runtime.udocker_start_on_restore` | start restored uDocker containers detached (default true) |
 | `docker.helper_image` | local image containing GNU tar |
-| `docker.stop_timeout_seconds` | graceful stop timeout |
+| `docker.stop_timeout_seconds` | graceful Docker stop timeout |
+| `udocker.tar_bin` / `tar_flags` | host GNU tar and extra flags for uDocker archives |
+| `udocker.stop_timeout_seconds` | signal timeout when stopping uDocker processes |
 | `restore.port_conflict` | `fail` or `auto` |
 | `restore.instance_separator` | separator in `env--version` names |
 | `cleanup.protected_paths` | extra host paths that must never be deleted |
 | `verification.verify_staging` | also deep-read staging before publishing |
+| `verification.verify_image_content` | verify loaded image layer/config content (default true) |
+| `io.chunk_size_mb` | streaming copy buffer (default 4 MiB) |
 | `ui.progress` | transfer progress display |
 
 ### How the remote path is resolved
@@ -877,6 +1092,9 @@ The application does not modify rclone configuration or credentials.
 | `DOCKER_DRIVE_REMOTE_ROOT` | full remote path override, e.g. `gdrive:Docker-Images-Test/run-1` |
 | `DOCKER_DRIVE_RCLONE` | alternate rclone executable |
 | `DOCKER_DRIVE_DOCKER` | alternate Docker executable |
+| `DOCKER_DRIVE_UDOCKER` | alternate uDocker executable or `udocker.py` path |
+| `DOCKER_DRIVE_UDOCKER_PYTHON` | Python interpreter for a `udocker.py` installation |
+| `DOCKER_DRIVE_RUNTIME` | force `docker` or `udocker` for a command |
 | `DOCKER_DRIVE_PYTHON` | Python interpreter for command wrappers |
 | `DOCKER_DRIVE_DEBUG=1` | print tracebacks for unexpected errors |
 
@@ -910,9 +1128,11 @@ Each environment has independent version management.
 ### Metadata
 
 - `manifest.json` records environment, version, schema, UTC timestamps, source
-  container, image ID, platform/architecture, archive names, compressed sizes,
-  SHA-256 hashes, mount mappings, configuration reference and completion
-  status.
+  container, image ID/content digests, runtime detection, platform/
+  architecture, archive names, compressed sizes, SHA-256 hashes, mount
+  mappings, excluded runtime paths, configuration reference and completion
+  status. Manifests without the new optional fields (all v1 backups) are still
+  restored by the same code path.
 - `checksums.sha256` covers every data artifact.
 - `complete.json` hashes the manifest and checksums file and is written last.
 - `latest.json` points to the most recently published complete version.
@@ -920,6 +1140,38 @@ Each environment has independent version management.
 Google Drive has no transactional multi-file operations, so publication is
 layered: staging → server-side copy → independent verification → completion
 marker → latest reference.
+
+---
+
+---
+
+## Data safety guarantees
+
+- Local containers, images, volumes and bind data are never removed until the
+  complete remote backup has been independently downloaded, SHA-256 verified
+  and gzip-checked, the completion marker is written, and `latest.json` is
+  confirmed.
+- The completion marker is written **last**; a version without it is never
+  restorable. Published tags are immutable. `latest` is updated only after a
+  verified publication.
+- Every artifact is hashed while streaming. The remote copy is verified by
+  reading it back, not by trusting the local hash.
+- Restores verify each artifact against the manifest before the container is
+  started. Portable image archives additionally verify the loaded layer
+  digest and configuration fingerprint.
+- Extraction refuses absolute paths, `..` traversal and symlink escapes
+  (GNU tar exits non-zero; the restore is aborted and cleaned up). Restored
+  mount sources must be inside the instance directory and not symlinks.
+- An interrupted `dpull` is marked `install_status: incomplete`; the next run
+  refuses to reuse the directory unless `--replace-incomplete` is passed, so a
+  half-restored environment is never started or mistaken for complete.
+- External bind data is retained unless deleted with explicit per-path
+  authorization; protected paths, shared mounts and symlinks are never
+  deleted.
+- Secrets in environment variables stay in local metadata files mode 0600
+  (application directory 0700, uDocker launcher 0700) and are never printed by
+  the CLI. Remote metadata is plain Drive data; use rclone crypt for
+  encryption.
 
 ---
 
@@ -964,9 +1216,19 @@ PID/IPC/user namespaces are refused. Privileged mode, device mappings,
 dangerous capabilities and weak security options require explicit
 `--allow-*` flags.
 
-A valid `docker-compose.yml` is generated in every restored instance for
+A valid `docker-compose.yml` is generated in every Docker restored instance for
 documentation and manual use. The actual container is created with
-`docker create` so every option is controlled.
+`docker create` so every option is controlled. uDocker restores write a
+`start.sh` launcher (mode 0700, because env values may contain secrets) with
+the exact `udocker run` arguments plus `run.log`.
+
+On uDocker, the following configuration cannot be reproduced and is reported
+explicitly instead of being silently dropped: privileged mode, devices,
+capabilities, security options, host namespaces, memory/CPU/PID/shm/ulimit
+limits, restart policies, log configuration, health checks, custom hostname/
+domain, TTY flags and read-only mounts. Ports are published only in uDocker Pn
+execution modes. Environment, command, entrypoint, working directory, user,
+labels and mounts are preserved.
 
 ### Secrets
 
@@ -993,12 +1255,13 @@ Then set:
 
 ## Volume and bind data fidelity
 
-Backups use a root helper container with GNU tar and preserve, where the
-filesystem supports it:
+Docker backups use a root helper container with GNU tar; uDocker backups use
+host GNU tar. Both preserve, where the filesystem and runtime support it:
 
 - files and directory structure;
 - permissions;
-- numeric UID/GID and ownership;
+- numeric UID/GID and ownership (uDocker extracts files as the invoking user,
+  because it is rootless; ownership is reported as a target-runtime limit);
 - timestamps;
 - symbolic links;
 - hard links;
@@ -1007,33 +1270,79 @@ filesystem supports it:
 - sparse files.
 
 Non-local volume drivers, sockets, device nodes, FIFOs and tmpfs mounts fail
-safely rather than being silently omitted.
+safely rather than being silently omitted on Docker. uDocker has no named
+volumes; its bind sources are validated the same way.
 
-Restore extraction runs inside a root helper container whose only host mount is
-the intended target directory. Absolute paths, `..` traversal and symlink
-escapes cannot reach other host paths. Restored mount sources are checked to be
-inside the instance directory and not symlinks.
+Restore extraction on Docker runs inside a root helper container whose only
+host mount is the intended target directory. On uDocker, GNU tar runs as the
+user with `--no-same-owner`; GNU tar refuses absolute paths, `..` members and
+symlink escapes (verified in the test suite), and the same post-extraction
+checks reject symlinked or out-of-instance mount sources.
 
 ---
 
-## Performance and rate limits
+## Performance, large files and rate limits
 
+- Everything is streamed: `producer | gzip | rclone rcat` for uploads and
+  `rclone cat | gunzip | consumer` for restores. Python only copies bounded
+  chunks (default 4 MiB); no full-sized archive ever touches local disk.
+  The uDocker image producer additionally runs one counting pass over the
+  rootfs so the outer tar member size is exact without a temporary file. This
+  reads the uDocker rootfs twice (metadata + data) but keeps disk usage at
+  zero; Docker pushes stream `docker save` only once.
 - Compression defaults to `pigz -1` when available, falling back to `gzip -1`.
-- No full-sized temporary archive is created; only small metadata files.
-- Docker layer sharing is preserved; base layers are never deleted.
-- Google Drive rate limiting can make operations slow, especially with
-  rclone’s shared OAuth client ID. The server log will recommend creating a
-  personal client ID; doing so is the single biggest speed improvement.
+  `compression.level` 1–9 and `compression.threads` are honoured.
+- Docker layer sharing is preserved for Docker-sourced archives; uDocker
+  sources produce a single portable layer.
+- `rclone.extra_flags` is applied to **every** rclone invocation: `rcat`,
+  `cat`, server-side `copy`, `copyto`/`moveto`, `deletefile`, `mkdir`,
+  `lsjson`, `lsf`, size and hash verification. Flags such as
+  `--drive-chunk-size=128M`, `--tpslimit`, `--timeout` or `--retries-sleep`
+  therefore behave consistently for images, volumes, binds and metadata.
+- `rclone.low_level_retries` (default 10) lets rclone retry transient network
+  errors and resume Google Drive chunked uploads **within one process**. A
+  fully restarted `rcat` stdin stream cannot be resumed from byte zero and is
+  not claimed to be: the upload restarts from scratch after a transport
+  failure. Downloads use `rclone cat`, whose internal retries continue the
+  remote read where the backend supports it.
+- Transfer retries use exponential backoff with jitter
+  (`retry_delay_seconds` → `retry_max_delay_seconds`). Producer failures
+  (`docker save`, `tar`, an invalid archive) are **not** retried; transport
+  failures are.
+- 100 GB+ archives: set a personal rclone Google Drive client ID (the shared
+  one is heavily rate-limited and rclone warns it is **being retired during
+  2026**), keep `--drive-chunk-size` reasonable (64–128 MiB), and let
+  `low_level_retries` do its job. A single `dpush`
+  uploads the image once, then downloads the published copy once for
+  independent SHA-256/gzip verification — budget roughly 2× the compressed
+  size in Drive API traffic, not local disk.
 - Pulling several environments at once multiplies Drive API traffic. Two
-  concurrent pulls are reasonable; three or four may trigger rate-limit
-  backoff. Pulls of the same environment serialize on its local lock.
-- `dpush` uploads the image once and independently downloads the published copy
-  once for verification. Set `verification.verify_staging` to `true` only if
-  you also want an extra staging read-back before publishing.
+  concurrent pulls are reasonable; pulls of the same environment serialize on
+  its local lock. Pushes of **different** environments can run in parallel.
+- Memory stays bounded: a 512 MiB random image push measured ~87 MiB peak RSS
+  for the whole process tree (see the test report).
 
 ---
 
 ## Troubleshooting
+
+### Google Drive is very slow or returns rate-limit errors
+
+rclone's log contains:
+
+```text
+NOTICE: googledrive: This remote uses rclone's shared Google Drive client_id,
+which is being retired and will stop working during 2026. Create your own
+client_id ...
+```
+
+Create a personal OAuth client ID and configure the Drive remote as described
+in <https://rclone.org/drive/#making-your-own-client-id>. Under the shared
+client, a 2 MiB push can take ~10 minutes and individual metadata calls can
+stall for tens of seconds; Docker-Drive retries these operations with backoff,
+but a personal client ID is the only real fix. You can also reduce concurrent
+Drive use and avoid running an `rclone mount` on the same remote during large
+backups.
 
 ### The target remote does not exist or cannot be accessed
 
@@ -1052,7 +1361,9 @@ docker info
 ```
 
 Ensure Docker is running and your user can access `/var/run/docker.sock` (for
-example, via the `docker` group).
+example, via the `docker` group). If Docker is installed but unavailable,
+docker-drive automatically uses an operational uDocker; `dstatus` shows both
+probes. To force the failure instead of falling back, pass `--runtime docker`.
 
 ### Helper image is missing
 
@@ -1061,6 +1372,54 @@ docker pull debian:trixie
 ```
 
 Or set `docker.helper_image` to another local image containing GNU tar.
+
+### uDocker is installed but not selected
+
+```bash
+udocker version
+udocker ps
+```
+
+Docker is always preferred while `docker info` succeeds. Force uDocker with
+`--runtime udocker` or `DOCKER_DRIVE_RUNTIME=udocker`. If uDocker is installed
+as `udocker.py`, set `runtime.udocker_python` or `DOCKER_DRIVE_UDOCKER_PYTHON`.
+
+### uDocker cannot load a modern Docker archive
+
+Fixed automatically: `dpull --runtime udocker` transcodes nested OCI indexes
+on the fly. If you see an error mentioning `failed to extract container`, make
+sure you are using this version (Docker 25+ saves are multi-index OCI). The
+transcoder emits the flat OCI layout uDocker expects.
+
+### uDocker fails to start processes in a restricted notebook
+
+uDocker's default P1 mode uses PRoot/ptrace. Some hardened kernels or notebook
+sandboxes block ptrace. Try another execution mode for the affected container:
+
+```bash
+udocker setup --execmode=F2 <container>    # fakechroot, no ptrace
+# or
+udocker setup --execmode=P2 <container>
+```
+
+This is a uDocker/PRoot limitation, not a docker-drive limitation. The same
+rootless path used here (non-root user, PRoot, no Docker daemon) is what the
+runtime matrix exercises.
+
+### uDocker container name errors
+
+uDocker rejects `.` in container names. docker-drive sanitizes restored names
+and keeps the instance directory readable (`env--0.0.1`); use `udocker ps` or
+the printed launcher to see the exact alias.
+
+### uDocker push hits `Permission denied` on `/proc`, `/sys`, `/etc/resolv.conf`
+
+Those paths are runtime-managed by uDocker and are mode 000 after some Docker
+commits. docker-drive excludes them from image archives and reports
+`excluded_runtime_paths` in the manifest; Docker and uDocker recreate them at
+container start. Other mode-000 files that you created yourself must be made
+readable by their owner before pushing (the push fails loudly rather than
+silently dropping them).
 
 ### Failed push
 
@@ -1105,31 +1464,39 @@ exclusively owned. The app never runs `docker system prune`.
 
 ## Testing
 
-Unit tests:
+Unit tests (hermetic; no daemon, no cloud):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Docker helper tests (sparse files, ACL/xattr handling and malicious tar
-extraction):
+Docker helper tests (sparse files, malicious tar extraction):
 
 ```bash
 DDM_RUN_DOCKER_TESTS=1 python3 -m unittest tests.test_helpers -v
 ```
 
-Real end-to-end integration test against an isolated Drive directory:
+Existing Docker end-to-end regression test:
 
 ```bash
-export DOCKER_DRIVE_REMOTE_ROOT='gdrive:Docker-Images-Test/run-001'
+export DOCKER_DRIVE_REMOTE_ROOT=':local:/tmp/ddm-test'
 python3 tests/integration_test.py
 ```
 
-The integration test creates disposable containers, volumes and binds,
-publishes two versions, restores them simultaneously, injects an upload
-failure, verifies that a corrupted backup fails safely, and cleans up its own
-resources. It refuses to run unless the remote override contains
-`Docker-Images-Test` (or `DDM_TEST_CONFIRM=1` is set).
+Full runtime matrix (all four workflows, legacy backups, failures, interruption,
+locks, rate limits, auth expiry, concurrency, sparse/xattr/permissions):
+
+```bash
+export DOCKER_DRIVE_UDOCKER="$(command -v udocker)"
+export DOCKER_DRIVE_REMOTE_ROOT=':local:/tmp/ddm-matrix'
+export DDM_TEST_CONFIRM=1
+python3 tests/runtime_matrix_test.py            # add --large for 512MiB + 8GiB sparse
+```
+
+Any rclone backend works as the target (local, Drive, crypt). The matrix test
+uses only disposable names and an isolated remote root; it purges that root
+afterwards unless `--keep-cloud` is passed. Reports are written to
+`tests/results/runtime-matrix-<id>.json`.
 
 A detailed real-server test report is in
 [`tests/TEST_REPORT.md`](tests/TEST_REPORT.md).
@@ -1139,19 +1506,23 @@ A detailed real-server test report is in
 ## Architecture
 
 ```text
-docker_drive.py        CLI parser and dispatch
+docker_drive.py         CLI parser and dispatch
 modules/
-├── config.py          configuration, remote path, paths and labels
-├── util.py            errors, locks, hashing, safe paths, formatting
-├── stream.py          streaming upload/download pipelines with hashing
-├── docker_manager.py  inspect, commit/save/load, helper tar, create, cleanup
-├── rclone_manager.py  native rclone operations and verification
-├── volume_manager.py  mount classification and ownership analysis
-├── version_manager.py cloud layout, manifests, publish, latest, verify, list
-├── backup_manager.py  dpush orchestration and failure handling
-├── restore_manager.py dpull orchestration, ports, compose, container create
-├── cleanup.py         conservative local cleanup
-└── status.py          dlist, dverify, dstatus
+├── config.py           configuration, remote path, paths and labels
+├── util.py             errors, locks, hashing, safe paths, formatting
+├── runtime.py          Docker/uDocker detection, forced preference, session
+├── stream.py           streaming upload/download pipelines with hashing/retry
+├── docker_manager.py   Docker inspect, commit/save/load, helper tar, create
+├── udocker_cli.py      uDocker CLI wrapper and output parsing
+├── udocker_manager.py  uDocker inspect/load/create/start/stop + tar backend
+├── image_archive.py    portable image producer, transcode and structure verify
+├── rclone_manager.py   native rclone operations and verification
+├── volume_manager.py   mount classification and ownership analysis
+├── version_manager.py  cloud layout, manifests, publish, latest, verify, list
+├── backup_manager.py   dpush orchestration and failure handling
+├── restore_manager.py  dpull orchestration, ports, compose, launcher, create
+├── cleanup.py          conservative local cleanup
+└── status.py           dlist, dverify, dstatus
 ```
 
 Standard-library Python only. No third-party Python packages are required.
@@ -1162,24 +1533,47 @@ Standard-library Python only. No third-party Python packages are required.
 
 - Google Drive has no atomic multi-file publication or cross-server lock. Do
   not push the same environment/tag from multiple servers simultaneously.
-- A full image archive is streamed for each version; Docker incremental layer
-  uploads are not assumed.
+- A full image archive is streamed for each version; incremental layer uploads
+  are not assumed.
 - Docker may retain shared base/image layers used by other environments.
 - External bind paths are retained unless explicitly authorized.
-- Only the local Docker volume driver is supported.
-- tmpfs and other ephemeral mount types fail safely.
-- Host PID/IPC/user namespaces are not restored; host networking is replaced by
-  an isolated bridge network and reported.
-- Compose is generated as documentation; the container is created directly.
+- On Docker, only the local volume driver is supported; tmpfs and other
+  ephemeral mount types fail safely.
+- uDocker has no named volumes, networks, restart policies, limits, health
+  checks, capabilities, devices or persistent mount/env/user/workdir state.
+  Known gaps are printed before/after restore; data mounts are preserved as
+  bind mounts. See *What uDocker cannot represent*.
+- uDocker container names cannot contain `.`; aliases are sanitized with a
+  short hash while instance directories keep the normal name.
+- uDocker runtime paths (`/proc`, `/sys`, `/dev`, `/lib/modules`,
+  `/etc/resolv.conf`, `/etc/host.conf`) are excluded from image archives and
+  recreated by the target runtime. They are listed in the manifest.
+- uDocker extracts files as the invoking user, so numeric ownership from a
+  Docker-sourced volume is not reproduced on a uDocker target.
+- uDocker 1.3.17's `rmi` reference-counts digest-named layer symlinks but not
+  the `container.json` symlink, so removing one tag can delete an image config
+  shared by other tags. docker-drive only removes `docker-drive/*` image tags
+  that are unused by containers, and a restore that finds an unusable local
+  image removes and reloads it from the verified backup. If you manually share
+  one image configuration under several tags, remove them deliberately.
+- Host PID/IPC/user namespaces are not restored; on Docker host networking is
+  replaced by an isolated bridge network and reported.
+- Compose is generated as documentation for Docker restores; the container is
+  created directly.
 - ACL/xattr/sparse fidelity depends on GNU tar and the filesystem.
 - Restore hashes artifacts while streaming; corruption is detected before the
-  container starts, and partial resources are cleaned up.
+  container starts, and partial resources are cleaned up. A SIGKILL can leave a
+  partial instance directory; `dpull --replace-incomplete` recovers it safely.
 - `latest` is updated as a separate final step after the completion marker. If
   it fails, the version is valid but local data is retained and the command
   reports failure.
 - Remote metadata is not encrypted by default; use rclone crypt for secrets.
+  uDocker `start.sh` files are mode 0700 for the same reason.
 - Bind/volume source or destination paths containing `:` are rejected because
-  of Docker’s `-v` syntax.
+  of Docker/uDocker `-v` syntax.
+- A stdin `rclone rcat` stream cannot resume after a process-level failure; it
+  restarts from scratch. Within one rclone process, Drive chunk retries do
+  resume.
 
 ---
 
@@ -1191,6 +1585,11 @@ Committing a live container filesystem is possible, but archiving volumes and
 bind mounts while writes are happening can produce an inconsistent backup.
 Stopping gives a point-in-time snapshot without requiring storage-level
 snapshots. `--keep-local` restarts the container after the backup.
+
+On uDocker there is no daemon: `dpush` finds the proot/udocker process tree for
+the container, remembers the exact `udocker run` arguments, and stops it with
+SIGTERM/SIGKILL. A failed push restarts the same command; a successful
+`--keep-local` push does too.
 
 ### What does `--from` do?
 

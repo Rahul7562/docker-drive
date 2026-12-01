@@ -2,15 +2,33 @@
 
 No full-sized archive ever touches local disk.  Producer stdout is fed through
 gzip/pigz into `rclone rcat`; the compressed byte stream is hashed on the fly.
-All subprocesses are checked (the Python equivalent of `set -o pipefail`).
+Downloads run `rclone cat | gunzip | consumer [| consumer...]` and hash while
+streaming.  All subprocesses are checked (the Python equivalent of
+`set -o pipefail`) and a whole chain is torn down when any stage fails.
+
+Reliability notes
+-----------------
+* A restartable stdin upload (`rclone rcat`) cannot be resumed from an
+  interrupted process: retries always start the producer again and delete the
+  partial remote object first.  Inside one rclone process, transient network
+  errors are retried by rclone itself, and for Google Drive rclone resumes the
+  upload session chunk-wise; this is the only resumability that actually
+  exists for a stream and it is not overstated anywhere else.
+* Producer failures (tar/docker save) are never retried: they are not
+  transfer errors.  Only transport stage failures are retried, with
+  exponential backoff and jitter.
+* Progress is byte-exact; downloads use the expected compressed size for
+  percentage and ETA.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import random
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from typing import Optional, Sequence
@@ -33,6 +51,10 @@ class DownloadResult:
     elapsed: float
 
 
+class TransferError(util.AppError):
+    """A transport/rclone failure that is worth retrying."""
+
+
 def compression_cmd(config, *, decompress: bool = False) -> list[str]:
     prog = config.compression_program
     level = config.compression_level
@@ -44,6 +66,11 @@ def compression_cmd(config, *, decompress: bool = False) -> list[str]:
             cmd.extend(["-p", str(threads)])
         return cmd
     return [prog, "-dc" if decompress else f"-{level}"]
+
+
+def chunk_size(config) -> int:
+    mb = int(config.io.get("chunk_size_mb", 4) or 4) if hasattr(config, "io") else 4
+    return max(64 * 1024, min(64 * 1024 * 1024, mb * 1024 * 1024))
 
 
 def _tail_file(path: str, limit: int = 3000) -> str:
@@ -87,65 +114,114 @@ def _parse_tar_total(stderr_text: str) -> Optional[int]:
         return None
 
 
+def _normalize_commands(cmd) -> list[list[str]]:
+    if not cmd:
+        raise util.AppError("internal error: empty pipeline command")
+    if isinstance(cmd, (str, bytes)):
+        raise util.AppError("internal error: pipeline command must be a list")
+    if all(isinstance(x, (str, bytes)) for x in cmd):
+        return [[str(x) for x in cmd]]
+    out = []
+    for part in cmd:
+        out.append([str(x) for x in part])
+    if not all(out):
+        raise util.AppError("internal error: empty stage in pipeline")
+    return out
+
+
+def _stderr_slot(tmp_dir: str, suffix: str) -> tuple[str, object]:
+    fd, path = tempfile.mkstemp(prefix=f"ddm-{suffix}-", dir=tmp_dir)
+    return path, os.fdopen(fd, "w+b")
+
+
+def _retry_schedule(config, attempt: int) -> float:
+    base = max(0.0, float(config.rclone.get("retry_delay_seconds", 3) or 0))
+    max_delay = max(base, float(config.rclone.get("retry_max_delay_seconds", 60) or 60))
+    delay = min(max_delay, base * (2 ** max(0, attempt - 1)))
+    return delay + random.uniform(0, min(1.0, delay / 4 + 0.1))
+
+
+def _is_transfer_failure(exc: BaseException) -> bool:
+    return isinstance(exc, TransferError)
+
+
 def upload_stream(
     config,
-    producer_cmd: Sequence[str],
+    producer_cmd,
     remote_path: str,
     label: str,
     *,
-    retries: int = 1,
+    retries: Optional[int] = None,
     progress_enabled: Optional[bool] = None,
     run_id: str = "",
 ) -> UploadResult:
-    """Run `producer | gzip | rclone rcat remote` with hashing and retries."""
-    attempts = max(1, int(retries))
-    last_error: Optional[Exception] = None
+    """Run `producer [| producer...] | gzip | rclone rcat remote` with retries."""
+    producers = _normalize_commands(producer_cmd)
+    attempts = max(1, int(retries if retries is not None
+                          else config.rclone.get("retries", 3) or 1))
+    last_error: Optional[BaseException] = None
     for attempt in range(1, attempts + 1):
         if attempt > 1:
-            delay = min(30, int(config.rclone.get("retry_delay_seconds", 3)) * attempt)
-            print(f"  retrying {label} ({attempt}/{attempts}) in {delay}s ...", flush=True)
+            delay = _retry_schedule(config, attempt - 1)
+            print(f"  retrying {label} ({attempt}/{attempts}) in {delay:.1f}s ...", flush=True)
             time.sleep(delay)
-            # Remove a partial object; rcat cannot resume stdin.
+            # rcat cannot resume stdin: remove the partial object first.
+            # A missing object is fine; avoid retry sleeps on "not found".
             try:
-                subprocess.run(
-                    _rclone_cmd(config, ["deletefile", remote_path]),
+                probe = subprocess.run(
+                    _rclone_cmd(config, ["lsjson", "--stat", remote_path]),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=120,
                 )
+                if probe.returncode == 0:
+                    subprocess.run(
+                        _rclone_cmd(config, ["deletefile", remote_path]),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=600,
+                    )
             except Exception:
                 pass
 
         stderr_files: list[str] = []
+        stderr_handles: list = []
         procs: list[subprocess.Popen] = []
         try:
-            for suffix in ("producer", "gzip", "rclone"):
-                fd, path = __import__("tempfile").mkstemp(prefix=f"ddm-{suffix}-", dir=config.tmp_dir)
-                os.close(fd)
+            for suffix in [f"producer{i}" for i in range(len(producers))] + ["gzip", "rclone"]:
+                path, handle = _stderr_slot(config.tmp_dir, suffix)
                 stderr_files.append(path)
+                stderr_handles.append(handle)
 
-            producer = subprocess.Popen(
-                list(producer_cmd),
-                stdout=subprocess.PIPE,
-                stderr=open(stderr_files[0], "wb"),
-                bufsize=0,
-            )
-            procs.append(producer)
+            prev_stdout = None
+            for idx, cmd in enumerate(producers):
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=prev_stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_handles[idx],
+                    bufsize=0,
+                )
+                if prev_stdout is not None:
+                    prev_stdout.close()
+                prev_stdout = proc.stdout
+                procs.append(proc)
+
             gz = subprocess.Popen(
                 compression_cmd(config),
-                stdin=producer.stdout,
+                stdin=prev_stdout,
                 stdout=subprocess.PIPE,
-                stderr=open(stderr_files[1], "wb"),
+                stderr=stderr_handles[len(producers)],
                 bufsize=0,
             )
+            if prev_stdout is not None:
+                prev_stdout.close()
             procs.append(gz)
-            if producer.stdout:
-                producer.stdout.close()
             rclone = subprocess.Popen(
                 _rclone_cmd(config, ["rcat", remote_path]),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=open(stderr_files[2], "wb"),
+                stderr=stderr_handles[len(producers) + 1],
                 bufsize=0,
             )
             procs.append(rclone)
@@ -156,88 +232,122 @@ def upload_stream(
             prog = util.Progress(label, enabled=progress_enabled)
             broken = False
             assert gz.stdout is not None and rclone.stdin is not None
+            rfd = gz.stdout.fileno()
+            wfd = rclone.stdin.fileno()
+            buf_size = chunk_size(config)
             try:
                 while True:
-                    chunk = gz.stdout.read(1024 * 1024)
+                    chunk = os.read(rfd, buf_size)
                     if not chunk:
                         break
                     hasher.update(chunk)
                     size += len(chunk)
                     prog.update(len(chunk))
-                    try:
-                        rclone.stdin.write(chunk)
-                    except (BrokenPipeError, OSError):
-                        broken = True
+                    view = memoryview(chunk)
+                    while view:
+                        try:
+                            written = os.write(wfd, view)
+                        except (BrokenPipeError, OSError):
+                            broken = True
+                            break
+                        view = view[written:]
+                    if broken:
                         break
-                try:
-                    rclone.stdin.close()
-                except (BrokenPipeError, OSError):
-                    broken = True
             finally:
-                if gz.stdout:
+                try:
                     gz.stdout.close()
+                except OSError:
+                    pass
             prog.finish()
+            try:
+                rclone.stdin.close()
+            except (BrokenPipeError, OSError):
+                broken = True
 
             if broken:
                 _terminate(*procs)
-            rc_producer = producer.wait()
+            rc_producer = max([p.wait() for p in procs[:len(producers)]] or [0])
             rc_gz = gz.wait()
             rc_rclone = rclone.wait()
-            rc_gz = gz.wait()
-            rc_rclone = rclone.wait()
-            # Reap the rest (usually immediate).
             for p in procs:
                 if p.poll() is None:
                     p.wait()
             elapsed = time.monotonic() - started
             stderr_texts = [_tail_file(p) for p in stderr_files]
-            if broken or rc_producer != 0 or rc_gz != 0 or rc_rclone != 0:
-                details = []
-                for name, rc, err in zip(("producer", "compression", "rclone"), (rc_producer, rc_gz, rc_rclone), stderr_texts):
-                    if rc != 0:
-                        details.append(f"{name} exit {rc}: {err[-1500:]}")
+            producer_details = []
+            for idx in range(len(producers)):
+                rc = procs[idx].returncode
+                if rc not in (0, None):
+                    producer_details.append(f"producer{idx + 1} exit {rc}: {stderr_texts[idx][-1500:]}")
+            downstream_failed = broken or rc_gz != 0 or rc_rclone != 0
+            if downstream_failed:
+                details = list(producer_details)
+                if rc_gz != 0:
+                    details.append(f"compression exit {rc_gz}: {stderr_texts[len(producers)][-1500:]}")
+                if rc_rclone != 0:
+                    details.append(f"rclone exit {rc_rclone}: "
+                                   f"{stderr_texts[len(producers) + 1][-1500:]}")
                 if broken and not details:
                     details.append("rclone closed the upload stream early")
+                # A dead rclone closes the pipe and often makes the producer
+                # exit non-zero too (docker save, tar, ...).  That is a
+                # transport failure and worth retrying.  A compression-stage
+                # failure with a healthy rclone is not a network problem.
+                if rc_rclone != 0 or broken:
+                    raise TransferError(f"{label} upload failed:\n" + "\n".join(details))
                 raise util.AppError(f"{label} upload failed:\n" + "\n".join(details))
+            if producer_details:
+                raise util.AppError(f"{label} producer failed:\n" + "\n".join(producer_details))
             if size == 0:
                 raise util.AppError(f"{label} produced an empty archive; refusing to publish")
-            uncompressed = _parse_tar_total(stderr_texts[0])
+            uncompressed = _parse_tar_total(stderr_texts[len(producers) - 1])
             return UploadResult(hasher.hexdigest(), size, uncompressed, elapsed)
-        except Exception as exc:  # retry only retryable transfer errors
+        except BaseException as exc:
             last_error = exc
             _terminate(*procs)
-            if attempt >= attempts:
+            if not _is_transfer_failure(exc) or attempt >= attempts:
                 break
         finally:
+            for handle in stderr_handles:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
             for path in stderr_files:
                 util.remove_file(path)
     assert last_error is not None
-    raise last_error
+    if isinstance(last_error, util.AppError):
+        raise last_error
+    raise util.AppError(str(last_error))
 
 
 def download_stream(
     config,
     remote_path: str,
-    consumer_cmd: Sequence[str],
+    consumer_cmd,
     label: str,
     *,
     expected_sha256: str,
     expected_size: Optional[int] = None,
     progress_enabled: Optional[bool] = None,
+    consumer_preexec=None,
 ) -> DownloadResult:
-    """Run `rclone cat remote | gunzip | consumer` while hashing the upload."""
+    """Run `rclone cat remote | gunzip | consumer [| consumer...]` while hashing."""
+    consumers = _normalize_commands(consumer_cmd)
     stderr_files: list[str] = []
+    stderr_handles: list = []
     procs: list[subprocess.Popen] = []
+    consumer_out_path = ""
     try:
-        for suffix in ("rclone", "gunzip", "consumer"):
-            fd, path = __import__("tempfile").mkstemp(prefix=f"ddm-{suffix}-", dir=config.tmp_dir)
-            os.close(fd)
+        for suffix in ["rclone", "gunzip"] + [f"consumer{i}" for i in range(len(consumers))]:
+            path, handle = _stderr_slot(config.tmp_dir, suffix)
             stderr_files.append(path)
+            stderr_handles.append(handle)
 
         rclone = subprocess.Popen(
             _rclone_cmd(config, ["cat", remote_path]),
             stdout=subprocess.PIPE,
-            stderr=open(stderr_files[0], "wb"),
+            stderr=stderr_handles[0],
             bufsize=0,
         )
         procs.append(rclone)
@@ -245,64 +355,103 @@ def download_stream(
             compression_cmd(config, decompress=True),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=open(stderr_files[1], "wb"),
+            stderr=stderr_handles[1],
             bufsize=0,
         )
         procs.append(gz)
-        consumer = subprocess.Popen(
-            list(consumer_cmd),
-            stdin=gz.stdout,
-            stdout=subprocess.PIPE,
-            stderr=open(stderr_files[2], "wb"),
-            bufsize=0,
-        )
-        procs.append(consumer)
-        if gz.stdout:
-            gz.stdout.close()
+
+        prev_stdout = gz.stdout
+        consumer_procs: list[subprocess.Popen] = []
+        for idx, cmd in enumerate(consumers):
+            last = idx == len(consumers) - 1
+            opened_fd: Optional[int] = None
+            if last:
+                opened_fd, consumer_out_path = tempfile.mkstemp(prefix="ddm-consumer-out-",
+                                                                dir=config.tmp_dir)
+                out = opened_fd  # subprocess accepts an fd
+            else:
+                # Chain the next consumer to this stage's stdout.
+                out = subprocess.PIPE
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=prev_stdout,
+                    stdout=out,
+                    stderr=stderr_handles[2 + idx],
+                    bufsize=0,
+                    preexec_fn=consumer_preexec if last else None,
+                )
+            finally:
+                if opened_fd is not None:
+                    os.close(opened_fd)
+            if prev_stdout is not None:
+                prev_stdout.close()
+            prev_stdout = None if last else proc.stdout
+            consumer_procs.append(proc)
+            procs.append(proc)
+        consumer = consumer_procs[-1]
 
         hasher = hashlib.sha256()
         size = 0
         started = time.monotonic()
-        prog = util.Progress(label, enabled=progress_enabled)
+        prog = util.Progress(label, total=int(expected_size) if expected_size else None,
+                             enabled=progress_enabled)
         broken = False
         assert rclone.stdout is not None and gz.stdin is not None
+        rfd = rclone.stdout.fileno()
+        wfd = gz.stdin.fileno()
+        buf_size = chunk_size(config)
         try:
             while True:
-                chunk = rclone.stdout.read(1024 * 1024)
+                chunk = os.read(rfd, buf_size)
                 if not chunk:
                     break
                 hasher.update(chunk)
                 size += len(chunk)
                 prog.update(len(chunk))
-                try:
-                    gz.stdin.write(chunk)
-                except (BrokenPipeError, OSError):
-                    broken = True
+                view = memoryview(chunk)
+                while view:
+                    try:
+                        written = os.write(wfd, view)
+                    except (BrokenPipeError, OSError):
+                        broken = True
+                        break
+                    view = view[written:]
+                if broken:
                     break
-            try:
-                gz.stdin.close()
-            except (BrokenPipeError, OSError):
-                broken = True
         finally:
-            if rclone.stdout:
+            try:
                 rclone.stdout.close()
+            except OSError:
+                pass
         prog.finish()
+        try:
+            gz.stdin.close()
+        except (BrokenPipeError, OSError):
+            broken = True
 
         if broken:
             _terminate(*procs)
         rc_rclone = rclone.wait()
         rc_gz = gz.wait()
-        consumer_out, _ = consumer.communicate()
-        rc_consumer = consumer.returncode
+        rc_consumer = consumer.wait()
         for p in procs:
             if p.poll() is None:
                 p.wait()
         elapsed = time.monotonic() - started
         stderr_texts = [_tail_file(p) for p in stderr_files]
+        consumer_out = _tail_file(consumer_out_path, 4000)
         details = []
-        for name, rc, err in zip(("rclone", "decompression", "consumer"), (rc_rclone, rc_gz, rc_consumer), stderr_texts):
-            if rc != 0:
-                details.append(f"{name} exit {rc}: {err[-1500:]}")
+        if rc_rclone != 0:
+            details.append(f"rclone exit {rc_rclone}: {stderr_texts[0][-1500:]}")
+        if rc_gz != 0:
+            details.append(f"decompression exit {rc_gz}: {stderr_texts[1][-1500:]}")
+        for idx, proc in enumerate(consumer_procs):
+            if proc.returncode != 0:
+                detail = stderr_texts[2 + idx][-1500:]
+                if idx == len(consumer_procs) - 1 and consumer_out:
+                    detail = (detail + "\n" + consumer_out)[-1500:]
+                details.append(f"consumer{idx + 1} exit {proc.returncode}: {detail}")
         if broken and not details:
             details.append("consumer closed the stream early")
         if details:
@@ -320,65 +469,85 @@ def download_stream(
         return DownloadResult(actual, size, elapsed)
     finally:
         _terminate(*procs)
+        if consumer_out_path:
+            util.remove_file(consumer_out_path)
+        for handle in stderr_handles:
+            try:
+                handle.close()
+            except Exception:
+                pass
         for path in stderr_files:
             util.remove_file(path)
 
 
-def hash_remote(config, remote_path: str, *, verify_gzip: bool = False, progress_enabled: Optional[bool] = None,
-                label: str = "verify") -> tuple[int, str]:
+def hash_remote(config, remote_path: str, *, verify_gzip: bool = False,
+                progress_enabled: Optional[bool] = None, label: str = "verify",
+                expected_size: Optional[int] = None) -> tuple[int, str]:
     """Stream a remote file, hash it, optionally validate gzip integrity."""
     stderr_files: list[str] = []
+    stderr_handles: list = []
     procs: list[subprocess.Popen] = []
     gzip_proc: Optional[subprocess.Popen] = None
     try:
         for suffix in ("rclone", "gziptest"):
-            fd, path = __import__("tempfile").mkstemp(prefix=f"ddm-{suffix}-", dir=config.tmp_dir)
-            os.close(fd)
+            path, handle = _stderr_slot(config.tmp_dir, suffix)
             stderr_files.append(path)
+            stderr_handles.append(handle)
         rclone = subprocess.Popen(
             _rclone_cmd(config, ["cat", remote_path]),
             stdout=subprocess.PIPE,
-            stderr=open(stderr_files[0], "wb"),
+            stderr=stderr_handles[0],
             bufsize=0,
         )
         procs.append(rclone)
         if verify_gzip:
+            tester = "pigz" if config.compression_program == "pigz" else "gzip"
             gzip_proc = subprocess.Popen(
-                ["gzip", "-t"],
+                [tester, "-t"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=open(stderr_files[1], "wb"),
+                stderr=stderr_handles[1],
                 bufsize=0,
             )
             procs.append(gzip_proc)
         hasher = hashlib.sha256()
         size = 0
         started = time.monotonic()
-        prog = util.Progress(label, enabled=progress_enabled)
+        prog = util.Progress(label, total=int(expected_size) if expected_size else None,
+                             enabled=progress_enabled)
         gzip_broken = False
         assert rclone.stdout is not None
+        rfd = rclone.stdout.fileno()
+        wfd = gzip_proc.stdin.fileno() if gzip_proc is not None and gzip_proc.stdin else None
+        buf_size = chunk_size(config)
         try:
             while True:
-                chunk = rclone.stdout.read(1024 * 1024)
+                chunk = os.read(rfd, buf_size)
                 if not chunk:
                     break
                 hasher.update(chunk)
                 size += len(chunk)
                 prog.update(len(chunk))
-                if gzip_proc is not None and gzip_proc.stdin is not None and not gzip_broken:
-                    try:
-                        gzip_proc.stdin.write(chunk)
-                    except (BrokenPipeError, OSError):
-                        gzip_broken = True
-            if gzip_proc is not None and gzip_proc.stdin is not None and not gzip_broken:
-                try:
-                    gzip_proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    gzip_broken = True
+                if wfd is not None and not gzip_broken:
+                    view = memoryview(chunk)
+                    while view:
+                        try:
+                            written = os.write(wfd, view)
+                        except (BrokenPipeError, OSError):
+                            gzip_broken = True
+                            break
+                        view = view[written:]
         finally:
-            if rclone.stdout:
+            try:
                 rclone.stdout.close()
+            except OSError:
+                pass
         prog.finish()
+        if gzip_proc is not None and gzip_proc.stdin is not None and not gzip_broken:
+            try:
+                gzip_proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                gzip_broken = True
         rc_rclone = rclone.wait()
         rc_gzip = 0
         if gzip_proc is not None:
@@ -393,6 +562,11 @@ def hash_remote(config, remote_path: str, *, verify_gzip: bool = False, progress
         return size, hasher.hexdigest()
     finally:
         _terminate(*procs)
+        for handle in stderr_handles:
+            try:
+                handle.close()
+            except Exception:
+                pass
         for path in stderr_files:
             util.remove_file(path)
 
@@ -404,6 +578,15 @@ def _rclone_cmd(config, args: Sequence[str]) -> list[str]:
     timeout = int(config.rclone.get("timeout_seconds", 0) or 0)
     if timeout:
         cmd.extend(["--timeout", f"{timeout}s"])
+    low_level = int(config.rclone.get("low_level_retries", 10) or 0)
+    if low_level:
+        cmd.extend(["--low-level-retries", str(low_level)])
+    retries = int(config.rclone.get("retries", 3) or 0)
+    if retries:
+        cmd.extend(["--retries", str(retries)])
+    chunk = str(config.rclone.get("chunk_size") or "").strip()
+    if chunk:
+        cmd.extend(["--drive-chunk-size", chunk])
     for flag in config.rclone.get("extra_flags", []):
         if flag:
             cmd.append(str(flag))
@@ -411,5 +594,5 @@ def _rclone_cmd(config, args: Sequence[str]) -> list[str]:
     cmd.append("ERROR")
     cmd.append("--stats")
     cmd.append("0")
-    cmd.extend(args)
+    cmd.extend(str(a) for a in args)
     return cmd

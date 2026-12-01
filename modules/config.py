@@ -19,6 +19,9 @@ DEFAULTS: dict[str, Any] = {
         "checkers": 8,
         "retries": 3,
         "retry_delay_seconds": 3,
+        "retry_max_delay_seconds": 60,
+        "low_level_retries": 10,
+        "chunk_size": "",
         "timeout_seconds": 0,
         "extra_flags": [],
     },
@@ -27,11 +30,24 @@ DEFAULTS: dict[str, Any] = {
         "level": 1,
         "threads": 0,  # 0 = pigz automatic
     },
+    "runtime": {
+        "preference": "auto",  # auto | docker | udocker
+        "detect_timeout_seconds": 20,
+        "docker_bin": "",      # empty -> $DOCKER_DRIVE_DOCKER or "docker"
+        "udocker_bin": "",     # empty -> $DOCKER_DRIVE_UDOCKER or "udocker"
+        "udocker_python": "",  # interpreter for a udocker.py script
+        "udocker_start_on_restore": True,
+    },
     "docker": {
         "helper_image": "debian:trixie",
         "stop_timeout_seconds": 30,
         "commit_no_pause": True,
         "container_label_prefix": "com.docker-drive",
+    },
+    "udocker": {
+        "tar_bin": "tar",
+        "tar_flags": [],
+        "stop_timeout_seconds": 30,
     },
     "restore": {
         "port_conflict": "fail",  # fail | auto
@@ -44,6 +60,10 @@ DEFAULTS: dict[str, Any] = {
     "verification": {
         "verify_gzip": True,
         "verify_staging": False,
+        "verify_image_content": True,
+    },
+    "io": {
+        "chunk_size_mb": 4,
     },
     "ui": {
         "progress": True,
@@ -79,14 +99,20 @@ class Config:
 
         self.rclone = raw["rclone"]
         self.compression = raw["compression"]
+        self.runtime = raw["runtime"]
         self.docker = raw["docker"]
+        self.udocker = raw["udocker"]
         self.restore = raw["restore"]
         self.cleanup = raw["cleanup"]
         self.verification = raw["verification"]
+        self.io = raw["io"]
         self.ui = raw["ui"]
 
         self.rclone_bin = rclone_override or os.environ.get("DOCKER_DRIVE_RCLONE") or "rclone"
-        self.docker_bin = os.environ.get("DOCKER_DRIVE_DOCKER") or "docker"
+        docker_bin = (os.environ.get("DOCKER_DRIVE_DOCKER")
+                      or str(self.runtime.get("docker_bin") or "")
+                      or "docker")
+        self.docker_bin = docker_bin
 
         remote = str(self.rclone.get("remote") or "").strip()
         root = str(self.rclone.get("root") or "").strip()

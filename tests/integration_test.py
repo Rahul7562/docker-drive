@@ -128,7 +128,7 @@ def main():
             "echo named > /data/named/named.txt; echo anon > /data/anon/anon.txt; "
             "echo workspace > /workspace/from-container.txt; "
             "echo perm > /data/named/perm.txt; chmod 640 /data/named/perm.txt; "
-            "touch -d '2020-01-02 03:04:05 UTC' /data/named/perm.txt"])
+            "touch -t 202001020304.05 /data/named/perm.txt"])
         before_hash = sh([DOCKER, "exec", env, "sha256sum", "/data/named/named.txt", "/data/named/perm.txt",
                           "/data/anon/anon.txt", "/workspace/workspace.txt", "/workspace/from-container.txt"]).stdout
         print("environment", env, "named", named, "anonymous", anonymous)

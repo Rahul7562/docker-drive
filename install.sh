@@ -45,6 +45,7 @@ REMOTE_ROOT="${DDM_REMOTE_ROOT:-Docker-Images}"
 ACTION="install"
 PURGE=0
 WITH_DEPS=0
+WITH_UDOCKER=0
 EDIT_BASHRC=1
 CONFIGURE_RCLONE="auto"
 RCLONE_READY=0
@@ -73,6 +74,8 @@ Usage:
 Options:
   --with-deps           install missing system tools (Docker, rclone, pigz)
                         with apt-get, dnf, yum, pacman, zypper or apk
+  --with-udocker        install uDocker (rootless) under ~/.local/share
+                        when no operational runtime is present
   --remote NAME:        use this rclone remote (default: auto-detect)
   --remote-root PATH    remote directory (default: Docker-Images)
   --configure-rclone    run "rclone config" if no remote is configured
@@ -95,6 +98,7 @@ parse_args() {
             --uninstall|uninstall) ACTION="uninstall" ;;
             --purge) PURGE=1 ;;
             --with-deps|--install-deps) WITH_DEPS=1 ;;
+            --with-udocker|--install-udocker) WITH_UDOCKER=1 ;;
             --configure-rclone) CONFIGURE_RCLONE=1 ;;
             --no-rclone|--skip-rclone) CONFIGURE_RCLONE=0 ;;
             --no-bashrc|--skip-bashrc) EDIT_BASHRC=0 ;;
@@ -147,9 +151,12 @@ install_dependencies() {
     for tool in python3 tar gzip; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
-    for tool in docker rclone pigz; do
+    for tool in rclone pigz; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
+    if ! command -v docker >/dev/null 2>&1 && ! command -v udocker >/dev/null 2>&1; then
+        missing+=("docker")
+    fi
     if [ "${#missing[@]}" -eq 0 ]; then
         return 0
     fi
@@ -201,9 +208,67 @@ install_dependencies() {
         fi
     fi
 
-    for tool in docker rclone pigz; do
+    for tool in rclone pigz; do
         command -v "$tool" >/dev/null 2>&1 || warn "$tool is still not available; install it manually"
     done
+    command -v docker >/dev/null 2>&1 || \
+        warn "Docker is not installed; uDocker can be used instead (see below)"
+}
+
+install_udocker() {
+    if command -v udocker >/dev/null 2>&1 && udocker version >/dev/null 2>&1; then
+        say "uDocker is already installed."
+        return 0
+    fi
+    local version="${DDM_UDOCKER_VERSION:-1.3.17}"
+    local dest="${UDOCKER_DIR:-$HOME/.local/share/udocker-$version}"
+    local url="https://github.com/indigo-dc/udocker/releases/download/$version/udocker-$version.tar.gz"
+    local tmp
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/udocker-install.XXXXXX")"
+    say "Installing uDocker $version into $dest"
+    if ! download "$url" "$tmp/udocker.tar.gz"; then
+        warn "could not download uDocker $version"
+        rm -rf "$tmp"
+        return 0
+    fi
+    mkdir -p "$tmp/extract" "$(dirname "$dest")"
+    tar -xzf "$tmp/udocker.tar.gz" -C "$tmp/extract" || {
+        warn "could not extract uDocker"
+        rm -rf "$tmp"
+        return 0
+    }
+    local extracted
+    extracted="$(find "$tmp/extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    if [ -z "$extracted" ]; then
+        warn "uDocker archive was empty"
+        rm -rf "$tmp"
+        return 0
+    fi
+    rm -rf "$dest"
+    mv "$extracted" "$dest"
+    rm -rf "$tmp"
+    if [ ! -x "$dest/udocker/udocker" ]; then
+        warn "uDocker extraction did not produce $dest/udocker/udocker"
+        return 0
+    fi
+    if ! ( cd "$dest" && "$PYTHON_BIN" "$dest/udocker/maincmd.py" install ); then
+        warn "uDocker tools installation failed; run: cd $dest && $PYTHON_BIN ./udocker/maincmd.py install"
+    fi
+    mkdir -p "$BIN_DIR"
+    cat > "$BIN_DIR/udocker" <<EOF
+#!/usr/bin/env bash
+exec "$PYTHON_BIN" "$dest/udocker/maincmd.py" "\$@"
+EOF
+    chmod 755 "$BIN_DIR/udocker"
+    if "$BIN_DIR/udocker" version >/dev/null 2>&1; then
+        say "uDocker installed: $BIN_DIR/udocker"
+        case ":$PATH:" in
+            *":$BIN_DIR:"*) ;;
+            *) PATH="$BIN_DIR:$PATH"; export PATH ;;
+        esac
+    else
+        warn "uDocker command did not run correctly; check $dest"
+    fi
 }
 
 require_basic_tools() {
@@ -214,7 +279,27 @@ require_basic_tools() {
 }
 
 check_optional_tools() {
-    command -v docker >/dev/null 2>&1 || warn "docker was not found; install Docker before using dpush/dpull"
+    local docker_ok=0 udocker_ok=0
+    if command -v docker >/dev/null 2>&1; then
+        if { command -v timeout >/dev/null 2>&1 && timeout 20 docker info >/dev/null 2>&1; } \
+           || { ! command -v timeout >/dev/null 2>&1 && docker info >/dev/null 2>&1; }; then
+            docker_ok=1
+            say "Runtime: Docker is installed and operational (preferred)."
+        else
+            warn "Docker is installed but its daemon is not reachable; uDocker will be used when available"
+        fi
+    fi
+    if command -v udocker >/dev/null 2>&1 && udocker version >/dev/null 2>&1; then
+        udocker_ok=1
+        say "Runtime: uDocker is installed (used when Docker is unavailable)."
+    fi
+    if [ "$docker_ok" -eq 0 ] && [ "$udocker_ok" -eq 0 ]; then
+        warn "no operational container runtime found"
+        say "Install Docker Engine, or uDocker for rootless/restricted environments:"
+        say "  re-run this installer with --with-udocker, or follow:"
+        say "  curl -fsSL https://github.com/indigo-dc/udocker/releases/latest/download/udocker-1.3.17.tar.gz | tar xz -C \$HOME/.local/share"
+        say "  cd \$HOME/.local/share/udocker-1.3.17 && python3 ./udocker/maincmd.py install"
+    fi
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 \
         || warn "neither curl nor wget was found; the one-line installer needs one of them"
 }
@@ -514,6 +599,13 @@ PY
 install_app() {
     install_dependencies
     require_basic_tools
+    if [ "$WITH_UDOCKER" -eq 1 ]; then
+        if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            say "Docker is operational; uDocker installation skipped (--with-udocker is opt-in)."
+        else
+            install_udocker
+        fi
+    fi
     check_optional_tools
 
     local src
@@ -571,7 +663,7 @@ install_app() {
     else
         say "  1. Add the PATH line shown above to $BASHRC, then run: source $BASHRC"
     fi
-    say "  2. Verify Docker:  docker info"
+    say "  2. Verify runtime: docker info   (or: udocker version)"
     if [ "$RCLONE_READY" -eq 1 ]; then
         say "  3. Start using it: dpush <container>:<tag>"
     else

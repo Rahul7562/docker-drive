@@ -8,6 +8,9 @@
     "checkers": 8,
     "retries": 3,
     "retry_delay_seconds": 3,
+    "retry_max_delay_seconds": 60,
+    "low_level_retries": 10,
+    "chunk_size": "",
     "timeout_seconds": 0,
     "extra_flags": []
   },
@@ -16,11 +19,24 @@
     "level": 1,
     "threads": 0
   },
+  "runtime": {
+    "preference": "auto",
+    "detect_timeout_seconds": 20,
+    "docker_bin": "",
+    "udocker_bin": "",
+    "udocker_python": "",
+    "udocker_start_on_restore": true
+  },
   "docker": {
     "helper_image": "debian:trixie",
     "stop_timeout_seconds": 30,
     "commit_no_pause": true,
     "container_label_prefix": "com.docker-drive"
+  },
+  "udocker": {
+    "tar_bin": "tar",
+    "tar_flags": [],
+    "stop_timeout_seconds": 30
   },
   "restore": {
     "port_conflict": "fail",
@@ -32,7 +48,11 @@
   },
   "verification": {
     "verify_gzip": true,
-    "verify_staging": false
+    "verify_staging": false,
+    "verify_image_content": true
+  },
+  "io": {
+    "chunk_size_mb": 4
   },
   "ui": {
     "progress": true

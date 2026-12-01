@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import uuid
 from typing import Any, Optional
@@ -243,6 +242,7 @@ class CloudStore:
                     verify_gzip=bool(self.config.verification.get("verify_gzip", True)) and rel.endswith(".gz"),
                     progress_enabled=progress,
                     label=rel,
+                    expected_size=int(meta["size"]),
                 )
                 if actual_size != int(meta["size"]):
                     raise util.VerifyError(
@@ -466,6 +466,7 @@ class CloudStore:
                 verify_gzip=bool(self.config.verification.get("verify_gzip", True)) and rel.endswith(".gz"),
                 progress_enabled=progress,
                 label="verify " + rel,
+                expected_size=int(meta["size"]),
             )
             if actual_size != int(meta["size"]) or actual_sha != meta["sha256"]:
                 raise util.VerifyError(f"staged artifact verification failed: {rel}")
@@ -501,6 +502,7 @@ class CloudStore:
                 verify_gzip=bool(self.config.verification.get("verify_gzip", True)) and rel.endswith(".gz"),
                 progress_enabled=progress,
                 label="verify " + rel,
+                expected_size=int(meta["size"]),
             )
             if actual_size != int(meta["size"]) or actual_sha != meta["sha256"]:
                 raise util.VerifyError(f"artifact verification failed after publish copy: {rel}")
@@ -538,11 +540,14 @@ class CloudStore:
         remote = self.latest_path(env)
         tmp_remote = self.config.rclone_path(env, f".latest.json.tmp-{uuid.uuid4().hex[:10]}")
         self.rclone.write_bytes(tmp_remote, data)
+        moved = False
         try:
             self.rclone.move_file(tmp_remote, remote)
+            moved = True
         finally:
-            with __import__("contextlib").suppress(Exception):
-                self.rclone.delete_file(tmp_remote)
+            if not moved:
+                with __import__("contextlib").suppress(Exception):
+                    self.rclone.delete_file(tmp_remote, skip_if_missing=True)
         readback = self.rclone.read_json(remote, limit=1024 * 1024)
         if readback.get("version") != tag or readback.get("manifest_sha256") != complete.get("manifest_sha256"):
             raise util.VerifyError(f"latest reference read-back mismatch for {env}:{tag}")

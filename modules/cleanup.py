@@ -10,7 +10,6 @@ Rules:
 from __future__ import annotations
 
 import os
-import shutil
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
@@ -260,8 +259,16 @@ def cleanup_local(
             if _overlaps(instance_root, others):
                 result.retained.append(f"instance directory {instance_root} (shared with another container)")
             else:
-                real = util.validate_deletable_path(instance_root, protected_roots=protected)
-                docker.remove_tree_as_root(real, protected_roots=protected)
+                # instance_root is on the protected list so that deleting a
+                # parent bind cannot remove it, but deleting the app-owned
+                # instance itself is the whole point.  Exclude only the exact
+                # target from the protection check.
+                instance_protected = [
+                    p for p in protected
+                    if p and os.path.realpath(p) != os.path.realpath(instance_root)
+                ]
+                real = util.validate_deletable_path(instance_root, protected_roots=instance_protected)
+                docker.remove_tree_as_root(real, protected_roots=instance_protected)
                 result.removed.append(f"instance directory {instance_root}")
                 # remove app instance metadata file
                 inst = labels.get(config.label_instance)

@@ -1,25 +1,53 @@
-"""`dpull` orchestration: resolve, verify, stream-restore and start."""
+"""`dpull` orchestration: resolve, verify, stream-restore and start.
+
+Works with both container runtimes:
+
+* Docker: stream the image into ``docker load`` and recreate the container
+  with ``docker create`` + ``docker start`` (unchanged behaviour).
+* uDocker: stream the archive through a transcoder into ``udocker load``,
+  extract volumes/binds, create the container and (by default) start it
+  detached, exactly like ``docker start`` would.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import shutil
-import socket
+import platform
 import sys
 import time
 from typing import Any, Optional
 
 from . import util
 from . import stream
-from .docker_manager import DockerManager
 from .rclone_manager import RcloneManager
-from .version_manager import CloudStore, manifest_artifacts, parse_pull_target, validate_tag
-from .volume_manager import find_instance_root
+from . import runtime as runtime_mod
+from .version_manager import CloudStore, manifest_artifacts, parse_pull_target
 
 
 def _instance_name(config, env: str, ref: str) -> str:
     return f"{env}{config.restore.get('instance_separator', '--')}{ref}"
+
+
+def _udocker_safe_name(instance: str) -> str:
+    """uDocker name aliases reject '/', '.', spaces and brackets.
+
+    Keep the same name when possible; otherwise replace forbidden characters
+    and append a short hash so two different versions can never collide
+    (e.g. ``0.0.1`` and ``0_0_1``).
+    """
+    invalid = set("/ .[]")
+    if not any(ch in instance for ch in invalid):
+        return instance
+    sanitized = "".join("_" if ch in invalid else ch for ch in instance)
+    return f"{sanitized}-{hashlib.sha1(instance.encode()).hexdigest()[:6]}"
+
+
+def _container_name(config, runtime_name: str, instance: str) -> str:
+    if runtime_name == "docker":
+        return instance
+    return _udocker_safe_name(instance)
 
 
 def _parse_port_override(spec: str) -> dict[str, Any]:
@@ -140,22 +168,24 @@ def _check_dangerous(config, host: dict[str, Any], container_config: dict[str, A
     dangerous_caps = {"SYS_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_READ_SEARCH", "ALL"}
     security = [str(s).lower() for s in (host.get("SecurityOpt") or [])]
     dangerous_security = [s for s in security if "unconfined" in s or s in ("label=disable", "no-new-privileges=false")]
-    if privileged and not getattr(args, "allow_privileged", False):
+    allow_priv = getattr(args, "allow_privileged", False)
+    allow_dev = getattr(args, "allow_devices", False)
+    if privileged and not allow_priv:
         raise util.UsageError(
             "backup container was privileged; refusing to restore automatically",
             "Re-run with --allow-privileged only after reviewing the configuration.",
         )
-    if devices and not getattr(args, "allow_devices", False):
+    if devices and not allow_dev:
         raise util.UsageError(
             "backup container has device mappings; refusing to restore automatically",
             "Re-run with --allow-devices only after reviewing the configuration.",
         )
-    if any(c in dangerous_caps for c in caps) and not getattr(args, "allow_privileged", False):
+    if any(c in dangerous_caps for c in caps) and not allow_priv:
         raise util.UsageError(
             "backup container requests dangerous capabilities: " + ", ".join(caps),
             "Re-run with --allow-privileged only after reviewing the configuration.",
         )
-    if dangerous_security and not getattr(args, "allow_privileged", False):
+    if dangerous_security and not allow_priv:
         raise util.UsageError(
             "backup container requests weak security options: " + ", ".join(dangerous_security),
             "Re-run with --allow-privileged only after reviewing the configuration.",
@@ -173,6 +203,53 @@ def _check_dangerous(config, host: dict[str, Any], container_config: dict[str, A
     if host.get("VolumesFrom"):
         warnings.append("VolumesFrom from the original container is not reproduced")
     return warnings
+
+
+def _udocker_limitations(host: dict[str, Any], cfg: dict[str, Any],
+                         mappings: list[dict[str, Any]]) -> list[str]:
+    """Explicitly list configuration uDocker cannot reproduce."""
+    out: list[str] = []
+    if host.get("Privileged"):
+        out.append("privileged mode")
+    if host.get("Devices"):
+        out.append(f"device mappings ({len(host['Devices'])})")
+    if host.get("CapAdd"):
+        out.append("added capabilities: " + ", ".join(str(c) for c in host["CapAdd"]))
+    if host.get("SecurityOpt"):
+        out.append("security options: " + ", ".join(str(s) for s in host["SecurityOpt"]))
+    for key, label in (("PidMode", "host PID namespace"), ("IpcMode", "host IPC namespace"),
+                       ("UsernsMode", "user namespace"), ("CgroupnsMode", "cgroup namespace")):
+        if host.get(key):
+            out.append(label)
+    for key, label in (("Memory", "memory limit"), ("MemorySwap", "memory+swap limit"),
+                       ("MemoryReservation", "memory reservation"), ("NanoCpus", "CPU limit"),
+                       ("CpuShares", "CPU shares"), ("CpuQuota", "CPU quota"),
+                       ("CpusetCpus", "CPU set"), ("CpusetMems", "memory node set"),
+                       ("PidsLimit", "PID limit"), ("ShmSize", "shared memory size"),
+                       ("Ulimits", "ulimits")):
+        if host.get(key):
+            out.append(label)
+    restart = (host.get("RestartPolicy") or {}).get("Name")
+    if restart and restart != "no":
+        out.append(f"restart policy {restart!r}")
+    if host.get("ReadonlyRootfs"):
+        out.append("read-only root filesystem")
+    if host.get("LogConfig"):
+        out.append("logging configuration")
+    if cfg.get("Healthcheck") and (cfg["Healthcheck"].get("Test") or []) != ["NONE"]:
+        out.append("health check")
+    if cfg.get("Hostname"):
+        out.append("custom hostname")
+    if cfg.get("Domainname"):
+        out.append("domain name")
+    if cfg.get("Tty") or cfg.get("OpenStdin"):
+        out.append("TTY/interactive flags (uDocker attaches the terminal it is run from)")
+    if mappings and any(m["host_port"] for m in mappings):
+        out.append("port publication only works in uDocker Pn execution modes")
+    ro = [m for m in (cfg.get("_mount_readonly") or [])]
+    if ro:
+        out.append("read-only bind mounts: " + ", ".join(ro))
+    return out
 
 
 def _compose_file(instance: str, manifest: dict[str, Any], ccfg: dict[str, Any], host: dict[str, Any],
@@ -424,12 +501,67 @@ def _build_create_args(config, instance: str, image_ref: str, manifest: dict[str
     return args
 
 
-def _verify_loaded_image(docker, ref: str, expected_id: str) -> None:
-    info = docker.inspect_image(ref)
-    if info.get("Id") != expected_id:
-        raise util.VerifyError(
-            f"loaded image ID mismatch: expected {expected_id}, got {info.get('Id')} for {ref}"
-        )
+def _udocker_run_spec(manifest: dict[str, Any], ccfg: dict[str, Any], mappings: list[dict[str, Any]],
+                      volume_map: dict[str, str], bind_map: dict[str, str],
+                      image_env: list[str], instance_dir: str) -> dict[str, Any]:
+    cfg = ccfg.get("config") or {}
+    mounts = []
+    read_only = []
+    for m in manifest.get("mounts") or []:
+        if m["type"] == "volume":
+            # uDocker has no named volumes: the restored volume directory is
+            # bind-mounted at the original destination.
+            src = util.safe_join(instance_dir, m["restore_path"])
+        else:
+            src = bind_map[m["restore_path"]]
+        if ":" in src or ":" in m["destination"]:
+            raise util.UsageError(f"paths containing ':' are not supported by uDocker mounts: {src}")
+        mounts.append({
+            "source": src,
+            "destination": m["destination"],
+            "read_only": bool(m["read_only"]),
+        })
+        if m["read_only"]:
+            read_only.append(m["destination"])
+    env = []
+    known = {str(x) for x in image_env}
+    for item in cfg.get("Env") or []:
+        if str(item) not in known:
+            env.append(str(item))
+    return {
+        "user": cfg.get("User") or "",
+        "workdir": cfg.get("WorkingDir") or "",
+        "entrypoint": [str(x) for x in (cfg.get("Entrypoint") or [])],
+        "cmd": [str(x) for x in (cfg.get("Cmd") or [])],
+        "env": env,
+        "mounts": mounts,
+        "read_only_mounts": read_only,
+        "ports": [{"container_port": m["container_port"], "host_port": m["host_port"],
+                   "host_ip": m["host_ip"], "proto": m["proto"]}
+                  for m in mappings if m["host_port"]],
+    }
+
+
+def _host_platform(docker, runtime_name: str) -> str:
+    def _norm_arch(a: str) -> str:
+        a = (a or "").lower()
+        return {"x86_64": "amd64", "x86-64": "amd64", "aarch64": "arm64",
+                "armv7l": "arm", "armv6l": "arm"}.get(a, a)
+
+    if runtime_name == "docker":
+        raw = docker.run(["info", "--format", "{{.OSType}}/{{.Architecture}}"]).stdout.decode().strip()
+        try:
+            host_os, host_arch = raw.split("/", 1)
+            return f"{host_os}/{_norm_arch(host_arch)}"
+        except ValueError:
+            return raw
+    host_os = platform.system().lower() or "linux"
+    return f"{host_os}/{_norm_arch(platform.machine())}"
+
+
+def _verify_loaded_image(docker, ref: str, expected: dict[str, Any],
+                         container_cfg: Optional[dict[str, Any]] = None) -> None:
+    docker.verify_loaded_image(ref, expected, container_cfg=container_cfg)
 
 
 def _restore_source_check(path: str, instance_dir: str, expect_dir: bool) -> None:
@@ -471,11 +603,11 @@ def _cleanup_failed_restore(config, docker, *, instance_dir: str, container: Opt
                 docker.remove_volume(vol)
         except Exception as exc:
             failures.append(f"volume {vol}: {exc}")
-    if loaded_image_ref and image_id and not image_existed_before:
+    if loaded_image_ref and not image_existed_before:
         try:
-            if not docker.image_users(image_id):
-                if docker.image_exists(loaded_image_ref):
-                    docker.remove_image(loaded_image_ref)
+            users = docker.image_users(image_id) if image_id else []
+            if not users and docker.image_exists(loaded_image_ref):
+                docker.remove_image(loaded_image_ref)
         except Exception as exc:
             failures.append(f"image: {exc}")
     if instance_dir and os.path.exists(instance_dir):
@@ -489,7 +621,9 @@ def _cleanup_failed_restore(config, docker, *, instance_dir: str, container: Opt
 def run_pull(args, config) -> int:
     started = time.monotonic()
     env, requested = parse_pull_target(args.target)
-    docker = DockerManager(config)
+    session = runtime_mod.detect_runtime(config, preference=getattr(args, "runtime", None))
+    docker = session.manager
+    runtime_name = session.name
     rclone = RcloneManager(config)
     cloud = CloudStore(rclone)
     progress = (bool(config.ui.get("progress", True)) and not getattr(args, "no_progress", False)
@@ -506,7 +640,7 @@ def run_pull(args, config) -> int:
 
     with util.FileLock(config.lock_path(env), timeout=float(getattr(args, "lock_timeout", 60))):
         try:
-            util.print_step(1, 7, "Resolving and validating backup")
+            util.print_step(1, 7, f"Resolving and validating backup ({session.label()})")
             docker.daemon_ok()
             rclone.check(create_root=False)
             resolved, complete, manifest = cloud.resolve(env, requested)
@@ -517,19 +651,37 @@ def run_pull(args, config) -> int:
             if manifest_sha != complete.get("manifest_sha256"):
                 raise util.VerifyError("manifest changed between metadata validation and download")
             instance = _instance_name(config, env, requested)
+            container = _container_name(config, runtime_name, instance)
             image_ref = str((manifest.get("image") or {}).get("local_ref") or "")
             image_archive = str((manifest.get("image") or {}).get("archive") or "")
             if image_archive not in artifacts:
                 raise util.VerifyError("image archive is not listed in the manifest artifacts")
             image_meta = artifacts[image_archive]
-            expected_image_id = str((manifest.get("image") or {}).get("id") or "")
+            archive_format = str((manifest.get("image") or {}).get("archive_format") or "")
+            expected_image = {
+                "id": str((manifest.get("image") or {}).get("id") or ""),
+                "id_kind": str((manifest.get("image") or {}).get("id_kind") or "strict"),
+                "layer_sha256": str((manifest.get("image") or {}).get("layer_sha256") or ""),
+                "config_fingerprint": str((manifest.get("image") or {}).get("config_fingerprint") or ""),
+            }
             container_cfg_rel = "container-config.json"
             if container_cfg_rel not in artifacts:
                 raise util.VerifyError("container configuration artifact is missing from the manifest")
             print(f"  Requested   : {env}:{requested}")
             print(f"  Resolved    : {env}:{resolved}")
-            print(f"  Container   : {instance}")
+            print(f"  Container   : {container}"
+                  + (f" (directory {instance})" if container != instance else ""))
             print(f"  Image       : {image_ref}")
+            if archive_format:
+                print(f"  Image format: {archive_format}")
+            source_runtime = str((manifest.get("runtime") or {}).get("runtime") or "")
+            if source_runtime and source_runtime != runtime_name:
+                print(f"  Source      : created with {source_runtime}; restoring into {runtime_name}")
+            recorded_limits = [str(x) for x in (manifest.get("unsupported") or []) if x]
+            if recorded_limits:
+                print("  Recorded source limitations (not restored):")
+                for item in recorded_limits:
+                    print(f"    - {item}")
 
             # Download and verify container config (small metadata).
             cfg_meta = artifacts[container_cfg_rel]
@@ -542,28 +694,33 @@ def run_pull(args, config) -> int:
                 raise util.VerifyError("container-config.json is not valid JSON") from exc
             ccfg_cfg = ccfg.get("config") or {}
             host = ccfg.get("host_config") or {}
-            warnings = _check_dangerous(config, host, ccfg_cfg, args)
+            if runtime_name == "docker":
+                warnings = _check_dangerous(config, host, ccfg_cfg, args)
+            else:
+                warnings = []
+                for m in manifest.get("mounts") or []:
+                    if m.get("read_only"):
+                        ccfg_cfg.setdefault("_mount_readonly", []).append(str(m.get("destination")))
+                limitations = _udocker_limitations(host, ccfg_cfg, _port_mappings(config, host, ccfg_cfg))
+                if limitations:
+                    print("  uDocker limitations (will be reported as NOT restored):")
+                    for item in limitations:
+                        print(f"    - {item}")
             if warnings:
                 for w in warnings:
                     print(f"  Warning     : {w}")
 
-            # Check platform compatibility.
-            def _norm_arch(a: str) -> str:
-                a = (a or "").lower()
-                return {"x86_64": "amd64", "x86-64": "amd64", "aarch64": "arm64",
-                        "armv7l": "arm", "armv6l": "arm"}.get(a, a)
-
-            host_platform_raw = docker.run(["info", "--format", "{{.OSType}}/{{.Architecture}}"]).stdout.decode().strip()
-            try:
-                host_os, host_arch = host_platform_raw.split("/", 1)
-                host_platform = f"{host_os}/{_norm_arch(host_arch)}"
-            except ValueError:
-                host_platform = host_platform_raw
+            # Platform compatibility.
+            host_platform = _host_platform(docker, runtime_name)
             backup_platform = str(manifest.get("platform") or "")
             if backup_platform:
                 try:
                     b_os, b_arch = backup_platform.split("/", 1)
-                    backup_platform = f"{b_os}/{_norm_arch(b_arch)}"
+                    def _norm(a: str) -> str:
+                        a = a.lower()
+                        return {"x86_64": "amd64", "x86-64": "amd64", "aarch64": "arm64",
+                                "armv7l": "arm", "armv6l": "arm"}.get(a, a)
+                    backup_platform = f"{b_os}/{_norm(b_arch)}"
                 except ValueError:
                     pass
             if backup_platform and backup_platform != host_platform and not getattr(args, "allow_platform_mismatch", False):
@@ -581,23 +738,58 @@ def run_pull(args, config) -> int:
             mounts_raw = int(restore.get("mounts_uncompressed_bytes") or 0)
             cwd = os.getcwd()
             free_data = util.disk_usage(cwd).free
-            docker_root = docker.docker_root()
-            free_docker = util.disk_usage(docker_root).free
+            storage_root = docker.storage_root()
+            free_storage = util.disk_usage(storage_root).free
             data_needed = mounts_raw + 256 * 1024 * 1024
-            docker_needed = image_size + 512 * 1024 * 1024
+            if runtime_name == "docker":
+                storage_needed = image_size + 512 * 1024 * 1024
+            else:
+                # uDocker stores the layer archive and extracts a full copy.
+                storage_needed = 2 * image_size + 256 * 1024 * 1024
             if free_data < data_needed:
                 raise util.SpaceError(
                     f"insufficient space in {cwd}: need ~{util.format_bytes(data_needed)}, have {util.format_bytes(free_data)}"
                 )
-            if free_docker < docker_needed:
+            if free_storage < storage_needed:
+                label = "Docker storage" if runtime_name == "docker" else "uDocker repository"
                 raise util.SpaceError(
-                    f"insufficient Docker storage space in {docker_root}: need ~{util.format_bytes(docker_needed)}, have {util.format_bytes(free_docker)}"
+                    f"insufficient {label} space in {storage_root}: "
+                    f"need ~{util.format_bytes(storage_needed)}, have {util.format_bytes(free_storage)}"
                 )
             instance_dir = os.path.abspath(os.path.join(cwd, instance))
             if os.path.exists(instance_dir):
-                raise util.ConflictError(f"restore directory already exists: {instance_dir}")
-            if docker.container_exists(instance):
-                raise util.ConflictError(f"container already exists: {instance}", "Refusing to overwrite an existing container.")
+                marker_path = os.path.join(instance_dir, ".docker-drive-instance.json")
+                stale = {}
+                if os.path.isfile(marker_path):
+                    with util.suppress(Exception):
+                        stale = util.read_json(marker_path) or {}
+                interrupted = (stale.get("app_owned") is True
+                               and stale.get("install_status") == "incomplete")
+                if interrupted and getattr(args, "replace_incomplete", False):
+                    if docker.container_exists(container):
+                        if runtime_name == "docker":
+                            hint = (f"Remove the partial container, its volumes and network first:\n"
+                                    f"  docker rm -f {container}\n"
+                                    f"  docker volume rm $(docker volume ls -q --filter label={config.label_instance}={container})\n"
+                                    f"  docker network rm {container}-net")
+                        else:
+                            hint = f"Remove the partial container first: udocker rm -f {container}"
+                        raise util.ConflictError(
+                            f"an interrupted restore left container {container!r}; remove it first",
+                            hint,
+                        )
+                    print(f"  Replacing   : interrupted restore directory {instance_dir}")
+                    docker.remove_tree_as_root(
+                        instance_dir,
+                        protected_roots=[cwd, os.path.expanduser("~"), config.data_home],
+                    )
+                else:
+                    hint = ("A previous dpull was interrupted; re-run with --replace-incomplete "
+                            "to remove the partial restore directory."
+                            if interrupted else "Choose another working directory or remove it yourself.")
+                    raise util.ConflictError(f"restore directory already exists: {instance_dir}", hint)
+            if docker.container_exists(container):
+                raise util.ConflictError(f"container already exists: {container}", "Refusing to overwrite an existing container.")
             volumes = {}
             for m in manifest.get("mounts") or []:
                 if m["type"] == "volume":
@@ -606,14 +798,15 @@ def run_pull(args, config) -> int:
                         raise util.ConflictError(f"volume already exists: {vname}")
                     volumes[m["name"]] = vname
             network = f"{instance}-net"
-            if docker.network_exists(network):
+            if runtime_name == "docker" and docker.network_exists(network):
                 raise util.ConflictError(f"network already exists: {network}")
             mappings = _resolve_port_conflicts(
                 config, docker, mappings,
                 auto_remap=bool(getattr(args, "auto_remap_ports", False)),
             )
             print(f"  Directory   : {instance_dir}")
-            print(f"  Disk space  : OK ({util.format_bytes(free_data)} free here, {util.format_bytes(free_docker)} free for Docker)")
+            print(f"  Disk space  : OK ({util.format_bytes(free_data)} free here, "
+                  f"{util.format_bytes(free_storage)} free for {runtime_name})")
             if mappings:
                 print("  Ports       : " + ", ".join(_port_arg(m) for m in mappings))
 
@@ -622,12 +815,15 @@ def run_pull(args, config) -> int:
                 print("Restore plan:")
                 for m in manifest.get("mounts") or []:
                     if m["type"] == "volume":
-                        print(f"  volume {m['destination']:<28} -> {os.path.join(instance_dir, m['restore_path'])} "
-                              f"(docker volume {volumes[m['name']]})")
+                        target = os.path.join(instance_dir, m["restore_path"])
+                        if runtime_name == "docker":
+                            target = f"{target} (docker volume {volumes[m['name']]})"
+                        print(f"  volume {m['destination']:<28} -> {target}")
                     else:
                         print(f"  bind   {m['destination']:<28} -> {os.path.join(instance_dir, m['restore_path'])}")
-                print(f"  image  {image_ref} -> Docker storage")
-                print(f"  network {network}")
+                print(f"  image  {image_ref} -> {runtime_name} storage")
+                if runtime_name == "docker":
+                    print(f"  network {network}")
                 print("\nAll artifacts would be SHA-256 verified while streaming.")
                 return util.EXIT_OK
 
@@ -636,12 +832,15 @@ def run_pull(args, config) -> int:
             marker = {
                 "schema_version": util.SCHEMA_VERSION,
                 "app_owned": True,
+                "install_status": "incomplete",
+                "runtime": runtime_name,
                 "environment": env,
                 "requested_ref": requested,
                 "resolved_version": resolved,
-                "container": instance,
+                "container": container,
+                "instance": instance,
                 "instance_dir": instance_dir,
-                "network": network,
+                "network": network if runtime_name == "docker" else None,
                 "manifest_sha256": complete.get("manifest_sha256"),
                 "created_at": util.utc_now(),
                 "volumes": volumes,
@@ -650,18 +849,62 @@ def run_pull(args, config) -> int:
             util.atomic_write_json(os.path.join(instance_dir, ".docker-drive-instance.json"), marker, mode=0o600)
 
             # [4/7] Image.
-            util.print_step(4, 7, "Streaming image and loading into Docker")
+            util.print_step(4, 7, f"Streaming image and loading into {runtime_name}")
             image_existed_before = docker.image_exists(image_ref)
-            download = stream.download_stream(
-                config, cloud.artifact_path(version_dir, image_archive), docker.load_cmd(), "image",
-                expected_sha256=image_meta["sha256"], expected_size=image_meta["size"],
-                progress_enabled=progress,
-            )
-            loaded_image = True
-            _verify_loaded_image(docker, image_ref, expected_image_id)
-            image_id = expected_image_id
-            print(f"  Loaded      : {image_ref} ({util.format_bytes(image_size)} uncompressed, "
-                  f"{util.format_bytes(download.compressed_size)} transferred)")
+            verify_content = bool(config.verification.get("verify_image_content", True))
+            remote_image_path = cloud.artifact_path(version_dir, image_archive)
+            reuse_existing = runtime_name == "udocker" and image_existed_before
+            if reuse_existing and verify_content:
+                # uDocker refuses to re-load an existing tag.  Reuse it only
+                # after independently proving it matches this backup, and
+                # still verify the remote archive bytes before proceeding.
+                try:
+                    _verify_loaded_image(docker, image_ref, expected_image, container_cfg=ccfg_cfg)
+                except util.AppError as exc:
+                    # A previous interrupted load can leave an unusable tag
+                    # behind; remove it (when unused) and load it again.
+                    users = []
+                    with util.suppress(Exception):
+                        users = docker.image_users(image_ref)
+                    if users:
+                        raise util.VerifyError(
+                            f"local image {image_ref} is in use by {', '.join(users)} but does not "
+                            "match this backup; remove those containers or use a different version"
+                        ) from exc
+                    print(f"  Local image unusable ({str(exc.message).splitlines()[0]}); reloading")
+                    with util.suppress(Exception):
+                        docker.remove_image(image_ref)
+                    reuse_existing = False
+                    image_existed_before = False
+            if reuse_existing:
+                actual_size, actual_sha = rclone.hash_remote(
+                    remote_image_path,
+                    verify_gzip=bool(config.verification.get("verify_gzip", True)),
+                    progress_enabled=progress,
+                    label="verify image",
+                    expected_size=image_meta["size"],
+                )
+                if actual_size != int(image_meta["size"]) or actual_sha != image_meta["sha256"]:
+                    raise util.VerifyError(
+                        "image archive verification failed (existing local image was not used)"
+                    )
+                print(f"  Reused      : {image_ref} (already present; content and remote archive verified)")
+                downloaded_size = actual_size
+            else:
+                pipeline = docker.load_image_pipeline(
+                    image_ref, archive_format=archive_format, platform=host_platform)
+                download = stream.download_stream(
+                    config, remote_image_path, pipeline, "image",
+                    expected_sha256=image_meta["sha256"], expected_size=image_meta["size"],
+                    progress_enabled=progress,
+                )
+                loaded_image = True
+                if verify_content:
+                    _verify_loaded_image(docker, image_ref, expected_image, container_cfg=ccfg_cfg)
+                downloaded_size = download.compressed_size
+                print(f"  Loaded      : {image_ref} ({util.format_bytes(image_size)} uncompressed, "
+                      f"{util.format_bytes(downloaded_size)} transferred)")
+            image_id = expected_image.get("id") or None
 
             # [5/7] Volumes and binds.
             util.print_step(5, 7, "Restoring volumes and bind mounts")
@@ -673,10 +916,12 @@ def run_pull(args, config) -> int:
                 meta = artifacts[rel]
                 target = util.safe_join(instance_dir, m["restore_path"])
                 os.makedirs(target, mode=0o755, exist_ok=True)
+                consumer = docker.extract_cmd(target)
+                preexec = docker.extract_preexec() if hasattr(docker, "extract_preexec") else None
                 stream.download_stream(
-                    config, cloud.artifact_path(version_dir, rel), docker.extract_cmd(target),
+                    config, cloud.artifact_path(version_dir, rel), consumer,
                     f"restore {rel}", expected_sha256=meta["sha256"], expected_size=meta["size"],
-                    progress_enabled=progress,
+                    progress_enabled=progress, consumer_preexec=preexec,
                 )
                 if m["type"] == "volume":
                     _restore_source_check(target, instance_dir, expect_dir=True)
@@ -686,7 +931,7 @@ def run_pull(args, config) -> int:
                     bind_map[m["restore_path"]] = source
                 print(f"  Restored    : {rel} -> {m['restore_path']}")
 
-            # [6/7] Create volumes, network and container.
+            # [6/7] Create the container.
             util.print_step(6, 7, "Reconstructing container configuration")
             labels = {
                 config.label_managed: "true",
@@ -694,83 +939,169 @@ def run_pull(args, config) -> int:
                 config.label_version: resolved,
                 config.label_instance: instance,
             }
-            for name, vname in volumes.items():
-                vol_path = util.safe_join(instance_dir, next(m["restore_path"] for m in manifest["mounts"] if m["name"] == name))
-                _restore_source_check(vol_path, instance_dir, expect_dir=True)
-                docker.create_volume_bind(vname, vol_path, labels)
-                created_volumes.append(vname)
-            docker.create_network(network, labels)
-            created_network = network
-            instance_meta = {
-                "schema_version": util.SCHEMA_VERSION,
-                "app_owned": True,
-                "environment": env,
-                "requested_ref": requested,
-                "resolved_version": resolved,
-                "container": instance,
-                "instance_dir": instance_dir,
-                "network": network,
-                "manifest_sha256": complete.get("manifest_sha256"),
-                "created_at": marker["created_at"],
-                "volumes": volumes,
-                "binds": bind_map,
-                "ports": mappings,
-            }
-            util.atomic_write_json(os.path.join(instance_dir, ".docker-drive-instance.json"), instance_meta, mode=0o600)
-            util.atomic_write_json(config.instance_meta_path(instance), instance_meta, mode=0o600)
-            for fname, data, mode in (
-                ("manifest.json", manifest_bytes, 0o600),
-                ("container-config.json", cfg_bytes, 0o600),
-                ("complete.json", util.json_bytes(complete), 0o600),
-            ):
-                util.atomic_write_bytes(os.path.join(instance_dir, fname), data, mode=mode)
-            checksums_bytes = rclone.read_bytes(version_dir + "/checksums.sha256", limit=4 * 1024 * 1024)
-            util.atomic_write_bytes(os.path.join(instance_dir, "checksums.sha256"), checksums_bytes, mode=0o600)
-            volume_map_for_compose = volumes
-            compose = _compose_file(instance, manifest, ccfg, host, mappings, volume_map_for_compose, bind_map,
-                                    network, instance_dir)
-            util.atomic_write_bytes(os.path.join(instance_dir, "docker-compose.yml"), compose.encode(), mode=0o600)
-            hostname = str(ccfg_cfg.get("Hostname") or instance)
-            create_args = _build_create_args(
-                config, instance, image_ref, manifest, ccfg, mappings, volumes, bind_map,
-                network, instance_dir, hostname, complete.get("manifest_sha256", ""),
-            )
-            container_id = docker.create_container({"args": create_args})
-            created_container = instance
-            docker.start(instance)
-            print(f"  Created     : {instance} ({container_id[:12]})")
+            started_state: dict[str, Any] = {}
+            if runtime_name == "docker":
+                for name, vname in volumes.items():
+                    vol_path = util.safe_join(instance_dir, next(m["restore_path"] for m in manifest["mounts"] if m["name"] == name))
+                    _restore_source_check(vol_path, instance_dir, expect_dir=True)
+                    docker.create_volume_bind(vname, vol_path, labels)
+                    created_volumes.append(vname)
+                docker.create_network(network, labels)
+                created_network = network
+                instance_meta = {
+                    "schema_version": util.SCHEMA_VERSION,
+                    "app_owned": True,
+                    "install_status": "incomplete",
+                    "runtime": runtime_name,
+                    "environment": env,
+                    "requested_ref": requested,
+                    "resolved_version": resolved,
+                    "container": instance,
+                    "instance_dir": instance_dir,
+                    "network": network,
+                    "manifest_sha256": complete.get("manifest_sha256"),
+                    "created_at": marker["created_at"],
+                    "volumes": volumes,
+                    "binds": bind_map,
+                    "ports": mappings,
+                }
+                util.atomic_write_json(os.path.join(instance_dir, ".docker-drive-instance.json"), instance_meta, mode=0o600)
+                util.atomic_write_json(config.instance_meta_path(instance), instance_meta, mode=0o600)
+                for fname, data, mode in (
+                    ("manifest.json", manifest_bytes, 0o600),
+                    ("container-config.json", cfg_bytes, 0o600),
+                    ("complete.json", util.json_bytes(complete), 0o600),
+                ):
+                    util.atomic_write_bytes(os.path.join(instance_dir, fname), data, mode=mode)
+                checksums_bytes = rclone.read_bytes(version_dir + "/checksums.sha256", limit=4 * 1024 * 1024)
+                util.atomic_write_bytes(os.path.join(instance_dir, "checksums.sha256"), checksums_bytes, mode=0o600)
+                compose = _compose_file(instance, manifest, ccfg, host, mappings, volumes, bind_map,
+                                        network, instance_dir)
+                util.atomic_write_bytes(os.path.join(instance_dir, "docker-compose.yml"), compose.encode(), mode=0o600)
+                hostname = str(ccfg_cfg.get("Hostname") or instance)
+                create_args = _build_create_args(
+                    config, container, image_ref, manifest, ccfg, mappings, volumes, bind_map,
+                    network, instance_dir, hostname, complete.get("manifest_sha256", ""),
+                )
+                container_id = docker.create_container({"args": create_args})
+                created_container = container
+                docker.start(container)
+                print(f"  Created     : {container} ({container_id[:12] if container_id else ''})")
+            else:
+                image_env: list[str] = []
+                try:
+                    blob = docker.inspect_image(image_ref)
+                    image_env = [str(x) for x in ((blob.get("config") or {}).get("Env") or [])]
+                except util.AppError:
+                    image_env = []
+                run_spec = _udocker_run_spec(manifest, ccfg, mappings, volumes, bind_map,
+                                             image_env, instance_dir)
+                container_id = docker.create_instance(container, image_ref)
+                created_container = container
+                container_dir = docker.cli.container_dir(container)
+                if not container_dir:
+                    raise util.AppError(f"uDocker container was not created correctly: {container}")
+                run_argv = docker.build_run_argv(container, run_spec)
+                instance_meta = {
+                    "schema_version": util.SCHEMA_VERSION,
+                    "app_owned": True,
+                    "install_status": "incomplete",
+                    "runtime": runtime_name,
+                    "environment": env,
+                    "requested_ref": requested,
+                    "resolved_version": resolved,
+                    "container": container,
+                    "instance": instance,
+                    "container_dir": container_dir,
+                    "instance_dir": instance_dir,
+                    "image": image_ref,
+                    "manifest_sha256": complete.get("manifest_sha256"),
+                    "created_at": marker["created_at"],
+                    "volumes": volumes,
+                    "binds": bind_map,
+                    "ports": mappings,
+                    "mounts_meta": run_spec["mounts"],
+                    "run_argv": run_argv,
+                    "log_path": os.path.join(instance_dir, "run.log"),
+                }
+                util.atomic_write_json(os.path.join(instance_dir, ".docker-drive-instance.json"), instance_meta, mode=0o600)
+                util.atomic_write_json(config.instance_meta_path(instance), instance_meta, mode=0o600)
+                util.atomic_write_json(os.path.join(container_dir, ".docker-drive-instance.json"),
+                                       instance_meta, mode=0o600)
+                for fname, data, mode in (
+                    ("manifest.json", manifest_bytes, 0o600),
+                    ("container-config.json", cfg_bytes, 0o600),
+                    ("complete.json", util.json_bytes(complete), 0o600),
+                ):
+                    util.atomic_write_bytes(os.path.join(instance_dir, fname), data, mode=mode)
+                checksums_bytes = rclone.read_bytes(version_dir + "/checksums.sha256", limit=4 * 1024 * 1024)
+                util.atomic_write_bytes(os.path.join(instance_dir, "checksums.sha256"), checksums_bytes, mode=0o600)
+                launcher = _udocker_launcher(container, docker.cli.base(), run_argv)
+                util.atomic_write_bytes(os.path.join(instance_dir, "start.sh"), launcher.encode(), mode=0o700)
+                print(f"  Created     : {container} (uDocker container {str(container_id)[:12]})")
+                if bool(config.runtime.get("udocker_start_on_restore", True)):
+                    docker.start(container)
+                    time.sleep(2)
+                    started_state = docker.container_state(container)
+                    if started_state.get("Running"):
+                        print(f"  Started     : {container} (detached, pid {started_state.get('Pid')})")
+                    else:
+                        print(f"  Started     : {container} (process already exited; see {instance_dir}/run.log)")
 
             # [7/7] Verify.
             util.print_step(7, 7, "Verifying container state")
-            time.sleep(2)
-            state = docker.container_state(instance)
-            status = state.get("Status")
+            if runtime_name == "docker":
+                time.sleep(2)
+                state = docker.container_state(container)
+            else:
+                if not started_state:
+                    started_state = docker.container_state(container)
+                state = started_state
+            status = state.get("Status", "unknown")
             exit_code = state.get("ExitCode")
             running = bool(state.get("Running"))
+            _mark_restore_complete(config, docker, runtime_name, instance_dir, instance, container)
             elapsed = time.monotonic() - started
             if running:
                 print("\nSUCCESS\n")
-            else:
+            elif runtime_name == "docker":
                 print("\nRESTORED — CONTAINER IS NOT RUNNING\n")
+            else:
+                print("\nRESTORED — container created; start it with the launcher or 'udocker run'\n")
+            util.print_kv("Runtime", session.label())
             util.print_kv("Environment", env)
             util.print_kv("Requested", requested)
             util.print_kv("Resolved", resolved)
-            util.print_kv("Container", f"{instance} ({status}, exit {exit_code})")
+            util.print_kv("Container", f"{container} ({status})")
             util.print_kv("Image", image_ref)
             util.print_kv("Directory", instance_dir)
-            util.print_kv("Volumes", ", ".join(volumes.values()) if volumes else "none")
+            if runtime_name == "docker":
+                util.print_kv("Volumes", ", ".join(volumes.values()) if volumes else "none")
+            else:
+                vol_dirs = [util.safe_join(instance_dir, m["restore_path"])
+                            for m in manifest.get("mounts") or [] if m.get("type") == "volume"]
+                util.print_kv("Volumes", ", ".join(vol_dirs) if vol_dirs else "none")
             util.print_kv("Binds", ", ".join(bind_map.values()) if bind_map else "none")
             util.print_kv("Elapsed", util.format_duration(elapsed))
-            if running:
-                print("\nAccess:")
-                print(f"  docker exec -it {instance} bash")
-                print(f"  docker exec -it {instance} sh")
-                print(f"  docker attach {instance}")
+            if runtime_name == "docker":
+                if running:
+                    print("\nAccess:")
+                    print(f"  docker exec -it {container} bash")
+                    print(f"  docker exec -it {container} sh")
+                    print(f"  docker attach {container}")
+                else:
+                    print(f"\nContainer exited with code {exit_code}. Inspect with:")
+                    print(f"  docker logs {container}")
+                success = True
+                verify_ok = running
             else:
-                print(f"\nContainer exited with code {exit_code}. Inspect with:")
-                print(f"  docker logs {instance}")
-            success = True
-            return util.EXIT_OK if running else util.EXIT_NOT_RUNNING
+                print("\nStart / attach:")
+                print(f"  {os.path.join(instance_dir, 'start.sh')}          # detached (as dpull does)")
+                print(f"  udocker run --nobanner {container} bash           # interactive")
+                print(f"  tail -f {os.path.join(instance_dir, 'run.log')}")
+                success = True
+                verify_ok = running if bool(config.runtime.get("udocker_start_on_restore", True)) else True
+            return util.EXIT_OK if verify_ok else util.EXIT_NOT_RUNNING
 
         except BaseException as exc:
             if not success:
@@ -794,3 +1125,52 @@ def run_pull(args, config) -> int:
                     raise util.AppError("interrupted; partial restore was cleaned up", 130) from exc
                 raise
             raise
+
+
+def _mark_restore_complete(config, docker, runtime_name: str, instance_dir: str,
+                           instance: str, container: str) -> None:
+    """Mark an app-owned restore as finished (safe interrupted-restore recovery)."""
+    marker = os.path.join(instance_dir, ".docker-drive-instance.json")
+    try:
+        meta = util.read_json(marker)
+    except Exception:
+        return
+    container_meta_path = None
+    if runtime_name == "udocker":
+        with util.suppress(Exception):
+            cdir = docker.cli.container_dir(container)
+            if cdir:
+                container_meta_path = os.path.join(cdir, ".docker-drive-instance.json")
+        if container_meta_path and os.path.isfile(container_meta_path):
+            # Preserve pid/run_argv/log_path written by start().
+            with util.suppress(Exception):
+                meta.update(util.read_json(container_meta_path) or {})
+    meta["install_status"] = "complete"
+    with util.suppress(Exception):
+        util.atomic_write_json(marker, meta, mode=0o600)
+    with util.suppress(Exception):
+        util.atomic_write_json(config.instance_meta_path(instance), meta, mode=0o600)
+    if container_meta_path:
+        with util.suppress(Exception):
+            util.atomic_write_json(container_meta_path, meta, mode=0o600)
+
+
+def _udocker_launcher(container: str, base: list[str], run_argv: list[str]) -> str:
+    import shlex
+    parts = " ".join(shlex.quote(str(x)) for x in base + run_argv)
+    return (
+        "#!/usr/bin/env bash\n"
+        f"# docker-drive: start/attach the restored uDocker environment ({container}).\n"
+        "# Usage: ./start.sh            (detached, log to run.log)\n"
+        "#        ./start.sh --foreground\n"
+        "set -euo pipefail\n"
+        "umask 077\n"
+        "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+        "LOG=\"$DIR/run.log\"\n"
+        f"CMD=({parts})\n"
+        "if [ \"${1:-}\" = \"--foreground\" ]; then\n"
+        "  exec \"${CMD[@]}\"\n"
+        "fi\n"
+        "setsid nohup \"${CMD[@]}\" </dev/null >>\"$LOG\" 2>&1 &\n"
+        "echo \"started pid $! (log: $LOG)\"\n"
+    )

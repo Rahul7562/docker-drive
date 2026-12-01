@@ -17,3 +17,34 @@ jobs:
         run: python3 -m compileall -q docker_drive.py modules tests
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
+      - name: Docker helper tests (sparse/xattr + malicious tar)
+        env:
+          DDM_RUN_DOCKER_TESTS: "1"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pigz
+          docker pull debian:trixie
+          python3 -m unittest tests.test_helpers -v
+
+  docker-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install rclone and base images
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
+          docker pull busybox:latest
+          docker pull debian:trixie
+      - name: Install docker-drive
+        run: |
+          DDM_SOURCE_DIR="$PWD" ./install.sh --no-bashrc --no-rclone
+      - name: Existing Docker -> Docker end-to-end regression
+        env:
+          DOCKER_DRIVE_REMOTE_ROOT: ":local:/tmp/ddm-ci/Docker-Images-Test/e2e"
+          DDM_TEST_CONFIRM: "1"
+        run: |
+          python3 tests/integration_test.py

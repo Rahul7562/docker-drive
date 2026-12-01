@@ -1,215 +1,306 @@
-# Real End-to-End Test Report
+# Docker-Drive v2 — Runtime-Independent Test Report
 
-Date: 2026-11-27  
-Server: Debian GNU/Linux 13 (trixie), kernel 6.12, x86_64  
-Docker: 29.10.1  
-rclone: 1.76.0  
-Python: 3.13.5  
-GNU tar: 1.35 (helper `debian:trixie`)  
-Compression: pigz 2.8 (level 1)  
-Production container `env-1` was running before, during and after testing and
-was never stopped, modified or deleted. Production Drive directory
-`googledrive:gdrive/Docker-Images` remained empty/untouched.
+Date: 2026-11-30
+Host: Debian GNU/Linux 13 (trixie), kernel 6.12, x86_64, 6 vCPU, 9 GiB RAM,
+161 GiB free disk.
+Python: 3.13.5
+Docker: 29.10.1 (containerd snapshotter, overlayfs)
+uDocker: 1.3.17 with PRoot (`proot-x86_64-4_8_0`)
+rclone: 1.76.0
+GNU tar: 1.35 (host + `debian:trixie` helper image)
+Compression: pigz 2.8 (level 1)
 
-All tests used an isolated remote:
+The v1 report (real Google Drive end-to-end run) is preserved as
+[`TEST_REPORT_V1.md`](TEST_REPORT_V1.md).
 
-```text
-googledrive:gdrive/Docker-Images-Test/e2e-ddmtest140548
-```
+## What was executed here
 
-Local raw logs are preserved in `tests/results/`.
+Most execution used a **local rclone backend** (`:local:/tmp/...`) with
+isolated disposable remote roots, containers, volumes and bind directories.
+No production backup or production container was touched. In addition, a
+focused Docker→Docker run was executed against **real Google Drive** under an
+isolated `Docker-Images-Test/focus-*` directory (see below). Authentication
+expiry and rate-limit failures were additionally **simulated** with
+fault-injecting rclone wrappers. The production Drive directory
+`Docker-Images` was never read or written.
 
-## Unit tests
-
-```text
-python3 -m unittest discover -s tests -v
-Ran 19 tests in 0.004s
-OK (skipped=2)
-```
-
-The two skipped tests are Docker-backed helper tests. Run explicitly:
-
-```text
-DDM_RUN_DOCKER_TESTS=1 python3 -m unittest tests.test_helpers -v
-Ran 2 tests in 5.609s
-OK
-```
-
-They verified:
-
-- a 20 MiB sparse file produced a 452-byte compressed archive and restored as
-  20 MiB apparent size / 12 KiB allocated, with correct content at both ends;
-- a malicious tar containing `../escape.txt` and an absolute path was rejected
-  by GNU tar with no write to the parent directory or `/tmp`.
-
-Unit coverage also includes target/tag parsing, Docker tag/latest reservation,
-safe path joining, protected deletion roots, checksum parsing/build, manifest
-path validation, latest-reference resolution (not alphabetical sorting),
-image-reference generation, port override/conflict logic, and shared
-volume/bind detection.
-
-## Mandatory end-to-end scenarios
-
-| # | Test | Result | Evidence |
-|---|---|---|---|
-| 1 | Create disposable Debian container | **PASS** | `ddmtest140548` on `debian:trixie` |
-| 2 | Install packages/create files | **PASS** | `less`, `attr`, `acl` installed; files in `/root` |
-| 3 | Attach named volume | **PASS** | `ddmvol-ddmtest140548-named:/data/named` |
-| 4 | Attach anonymous volume | **PASS** | random-name volume at `/data/anon` |
-| 5 | Attach bind workspace | **PASS** | `~/test-projects/work-...:/workspace` |
-| 6 | Populate all storage | **PASS** | files, dirs, symlink, hardlink, ACL, xattr, 1234:2345 ownership, 2020 timestamp |
-| 7 | Push `0.0.1` | **PASS** | 63.22 MiB uploaded; complete marker + latest published |
-| 8 | Verify uploaded archives | **PASS** | staged read-back, size checks, final SHA-256 + gzip; `dverify` verified 7 components |
-| 9 | Confirm exclusively owned local resources removed | **PASS** | container, image tag and 2 volumes removed; external bind retained by documented safety policy |
-| 10 | Pull `0.0.1` | **PASS** | isolated directory, container `ddmtest140548--0.0.1` running |
-| 11 | Verify packages/filesystem | **PASS** | `less` installed; root files, dirs, symlink and hardlink present |
-| 12 | Verify volumes/workspace | **PASS** | named, anonymous and bind contents all restored |
-| 13 | Verify hashes, permissions, ownership | **PASS (archive SHA + content/metadata checks)** | archive SHA-256 verified; `perm.txt` 1234:2345, mode 640+ACL mask, 2020 timestamp, ACL and `user.ddmtest` xattr; inode equality for hardlinks; symlink target |
-| 14 | Modify restored container | **PASS** | v2 files in root, named, anonymous and bind storage |
-| 15 | Push `0.0.2` | **PASS** | 63.22 MiB; app-owned instance dir/volumes/network fully removed |
-| 16 | Pull `latest` and `0.0.1` | **PASS** | `ddmtest140548--latest` (0.0.2) and `--0.0.1` restored into same directory |
-| 17 | Both containers run simultaneously | **PASS** | both `running` with distinct container IDs |
-| 18 | Volume data independent | **PASS** | latest-only files absent in 0.0.1; new writes did not leak |
-| 19 | Push one instance without affecting other | **PASS** | `dpush ...:0.0.3 --from ...--latest`; 0.0.1 stayed running with intact data |
-| 20 | Simulated failed upload leaves local data | **PASS** | source restarted, container/volumes/binds intact, derived image removed, no remote version/latest |
-| 21 | Corrupted backup fails safely | **PASS** | `dverify` exit 6 (size mismatch); `dpull` failed during gzip/image load; no container/volume/network/image/directory left |
-| 22 | Duplicate tags and existing container conflicts | **PASS** | duplicate push exit 3, source still running; existing container pull exit 3, no overwrite |
-| 23 | Shared-volume and unsafe-directory protection | **PASS** | shared volume retained while other container running; external bind retained by default; authorized bind deletion succeeded; protected-root deletion tests pass |
-| 24 | No full-sized temporary archives | **PASS** | watcher saw no >1 MiB file in app temp dir during a real push; temp dir empty afterward; only small metadata files created |
-| 25 | Measure local disk reclaimed | **PASS (reported by app)** | 61.06 MiB (v0.0.1), 38.51 MiB (v0.0.2), 176 KiB and 240 KiB (small BusyBox envs); filesystem free-space deltas |
-
-Notes on #13 and #25:
-
-- Individual file contents were byte-compared and every archive was checked
-  against a SHA-256 recorded during streaming. A separate pre-recorded
-  per-file hash table was not captured for the Debian environment; the archive
-  SHA-256 plus content comparison is stronger evidence for transport integrity.
-- Reclaimed size is measured as filesystem free-space delta. Docker may retain
-  shared base/image layers, so it can differ from the sum of image sizes.
-  `docker system df` showed shared layers remained, as required.
-
-## Additional tests
-
-| Test | Result | Detail |
+| Suite | Result | Notes |
 |---|---|---|
-| Bind-mounted individual file | **PASS** | `config.txt:/config/config.txt:ro`; restored 640, read-only mount enforced |
-| `--keep-local` | **PASS** | source container, image, volumes, bind file and data retained |
-| Port conflict detection | **PASS** | host port 18080 held; pull exit 3, no silent change |
-| Explicit port override | **PASS** | `--port 18081:80`; Docker publishes 18081, data restored |
-| Explicit auto-remap | **PASS** | dry-run with held 18080 remapped to 52897 and created nothing |
-| Ambiguous source selection | **PASS** | two eligible instances → exit 3 with explicit `--from` commands |
-| `--from` selection | **PASS** | dry-run selected the requested instance |
-| Local lock | **PASS** | held flock → exit 8 after timeout |
-| Failed push with existing `latest` | **PASS** | latest stayed `0.0.2`; source restarted; failed image tag removed |
-| Push restored container | **PASS** | modified 0.0.1 instance pushed as 0.0.2/0.0.3 |
-| `dlist` / `dlist env` | **PASS** | correct latest from `latest.json`, sizes and statuses |
-| `dverify` | **PASS** | 7 components, 63.23 MiB, SHA-256 + gzip |
-| `dverify` corrupted artifact | **PASS** | exit 6 |
-| `dstatus` | **PASS** | local containers, managed mounts, cloud versions, storage, metadata count |
-| Compose file | **PASS** | `docker compose config` accepted every generated file tested |
-| Help/entry points from `/` | **PASS** | all five `--help` commands worked from `/` |
-| Remote target validation | **PASS** | initial missing-directory failure was safe; fixed exit-code handling |
-| Rate-limit behavior | **PASS (slow)** | Drive rate limiting caused 6–9 minute operations; retries/pacing completed successfully |
-| Sparse/ACL/xattr/hardlink/symlink | **PASS** | helper and full push/pull tests |
-| Malicious tar traversal | **PASS** | blocked; no host escape |
+| `python3 -m unittest discover -s tests` | **OK — 47 tests** | 2 Docker-helper tests skipped by default, run explicitly below |
+| `DDM_RUN_DOCKER_TESTS=1 python3 -m unittest tests.test_helpers` | **OK — 2 tests** | 20 MiB sparse file; malicious tar (`../` and absolute path) rejected |
+| `python3 tests/integration_test.py` (v1 Docker flow) | **PASSED** | existing end-to-end test, unmodified behaviour |
+| `python3 tests/runtime_matrix_test.py` | **71 PASS, 0 FAIL, 0 SKIP** | all four workflows + legacy + failures + interruption + concurrency |
+| `python3 tests/runtime_matrix_test.py --large` | **76 PASS, 0 FAIL, 0 SKIP** | all matrix checks + 512 MiB random + 8 GiB sparse |
+| real Google Drive focused Docker→Docker | **PASS** | push 9m54s, pull 3m47s, verify 4m11s, 5/5 artifacts OK |
 
-## Timings observed
+Reports are machine-readable in `tests/results/runtime-matrix-*.json`.
 
-| Operation | Elapsed |
+## Runtime matrix — executed checks (71)
+
+Timing note: many Docker test containers run `sleep`, which ignores SIGTERM as
+PID 1, so each Docker stop takes the full 30 s graceful timeout before SIGKILL.
+Use `--stop-timeout` in real deployments where appropriate; the streaming
+measurements above include that wait.
+
+### Docker → Docker (regression, new path)
+- push, immutable publish, `latest` update, deep `dverify`
+- source container, named volume and anonymous volumes removed after publish
+- external bind retained without authorization (existing safety policy)
+- restore: named volume, 2 anonymous volumes, directory bind, read-only file
+  bind, port remapping, env, working directory, hostname, command
+- restored data round-trip, `640` permissions, timestamp, symlink, hard link
+- 8 MiB sparse file: logical size preserved
+- extended attribute (`user.ddm-test`) preserved
+- read-only flag preserved (`RW=false`)
+
+### Docker → uDocker
+- image transcoded from Docker 29 nested-OCI to flat OCI, loaded by uDocker
+- restore with 3 volume data sets + directory bind + read-only file bind
+- content, env, working directory, permissions, symlink, hard link verified by
+  running the restored container
+- sparse logical size preserved; host-side allocation stayed 8 KiB (sparse)
+- xattr preserved through host GNU tar extraction
+- read-only limitation reported explicitly (uDocker cannot enforce `ro`)
+- container created and started detached; `start.sh` is mode 0700
+
+### uDocker → Docker
+- re-push from a restored uDocker instance (mount recovery from metadata)
+- bind data update (`v2`) published and restored
+- portable `ddm-image-1` archive loaded by Docker, content/config verified by
+  `RootFS.Layers` diff-id + config fingerprint
+- file bind restored at the original path
+- read-only intent preserved when the target is Docker
+
+### uDocker → uDocker
+- same backup restored with uDocker; bind data and env verified by a one-off
+  `udocker run`
+- `--from <logical instance>` resolves the sanitized uDocker alias
+
+### uDocker-native environment
+- container created directly by uDocker (not by docker-drive), rootfs modified,
+  explicit `--mount HOST:/data`, custom Env and long-running command
+- pushed, then restored with **both** Docker and uDocker
+- files, env, 4 MiB sparse file and bind data verified in both targets
+
+### Legacy backup compatibility
+- an existing v1-schema manifest (new optional fields removed, completion
+  marker and `latest.json` re-hashed) restored successfully with Docker and
+  uDocker without migration
+
+### Failure scenarios (all executed)
+- neither runtime installed → clear error listing both probes
+- Docker installed, daemon down, `--runtime docker` → explicit failure, no
+  fallback
+- Docker installed, daemon down, `--runtime auto` with uDocker available → a
+  complete real `dpush` was executed through uDocker and published successfully
+- duplicate tag → exit 3, local data preserved
+- upload failure → source still running, `latest` unchanged, no complete marker
+- transient rate-limit error on first `rcat` → retried with backoff and
+  succeeded
+- expired authentication (every rclone call fails) → clear failure before the
+  container is stopped; container still running; `latest` unchanged
+- lock conflict → exit 8 (per-environment `flock`)
+- corrupted image archive → `dverify` exit 6; `dpull` fails; no container, no
+  instance directory
+- architecture mismatch (`linux/s390x` manifest) → exit 3 before download
+- dry run → no version, no `latest` change, no container changes
+- concurrent pushes of two different environments → both succeed; Docker
+  inspect race (container removed between `ps` and `inspect`) fixed and re-run
+- interrupted push (`SIGKILL` during upload) → nothing published, `latest`
+  unchanged, local container retained; retry of the same tag succeeds
+- uDocker push with an explicit `--mount` and
+  `--authorize-bind-delete PATH` → published, then the external bind was
+  deleted and the container removed (`Local data: Removed`)
+- stale incomplete restore directory → refused; `--replace-incomplete`
+  replaces it; marker becomes `complete`
+- disk-full during uDocker restore (`ulimit -f 500`, first load of a new image)
+  → clean failure, no instance directory, no container
+- second uDocker pull of the same version → existing image verified and reused
+  (uDocker refuses to reload an existing tag)
+
+## Large-file and resource measurements
+
+512 MiB of incompressible random data + an 8 GiB sparse file in a Docker
+volume (final frozen-code run):
+
+| Measurement | Result |
 |---|---|
-| Push Debian v0.0.1 (63.22 MiB compressed) | 9m 09s |
-| Pull Debian v0.0.1 | 2m 43s |
-| Push Debian v0.0.2 | 8m 06s |
-| Pull Debian latest | 2m 29s |
-| Pull Debian v0.0.1 (simultaneous) | 2m 42s |
-| Push Debian v0.0.3 from latest | 6m 43s |
-| `dverify` Debian v0.0.1 | 3m 49s |
-| `dlist` (Drive rate-limited) | 45–65s |
-| `dstatus` | 1m 02s |
-| Small BusyBox push | 7m 20s–9m 04s |
-| Failed small BusyBox upload | 3m 09s |
-| Corrupted pull (fails before download completes) | seconds after metadata |
-| Unit suite | 0.004s |
-| Docker helper tests | 5.6s |
+| `dpush` wall time | **90.2 s** (including commit, compression, upload, staged verification, publish and independent remote verification) |
+| Peak RSS, whole `dpush` process tree | **~85.4 MiB** (sampled from `/proc/*/status`) |
+| Restored random file SHA-256 | **matches source** |
+| Sparse file logical size | **8,589,934,592 bytes** preserved |
+| Sparse file allocated size after restore | **8 KiB** (sparse preserved) |
+| Temporary full-size archives | **none created** |
 
-The dominant delay was Google Drive API pacing/rate limiting using rclone's
-shared client_id. Upload itself commonly took 5–35 seconds; verification and
-metadata/API calls dominated the rest. Rclone's own notice recommends a
-personal client_id, which was not modified.
+The 100 GB target was not executed: this host does not have a 100 GB data set
+and the run would be dominated by network time. The architecture is identical
+for larger files (streaming, bounded buffers, no temporary archive), but
+100 GB remains to be validated on real infrastructure. Report this as an
+unresolved validation gap, not as proven reliability.
 
-## Local disk measurements
+## Real Google Drive observations
 
-At test start and end, the root filesystem was:
+The target rclone remote is operational (`rclone lsd googledrive:gdrive`
+succeeds) and uses rclone's shared OAuth client. A direct probe on this host
+(the user also runs a long-lived `rclone mount googledrive:`):
 
-```text
-/dev/vda1  197G  13G used  176G available
+| Probe | Result |
+|---|---|
+| `rclone copyto` 5-byte file | 3.8 s |
+| `cat tiny.gz \| rclone rcat` (tpslimit 2) | first attempt 40 s, subsequent 3–5 s |
+| `rclone cat` read-back | < 1 s |
+
+The 40 s outlier and occasional 20–30 s metadata stalls are consistent with
+shared-client Drive throttling/backoff, not local processing. rclone also
+prints a notice that the **shared Google Drive client ID is being retired
+during 2026**; a personal client ID is strongly recommended.
+
+### Real Drive focused end-to-end — PASS
+
+An isolated directory `googledrive:gdrive/Docker-Images-Test/focus-*` was used
+for one Docker→Docker environment (`busybox`, no volumes, `RF_FOO=bar`):
+
+| Step | Result | Time |
+|---|---|---|
+| `dpush real-focus:1.0.0` | published, all artifacts verified remotely, local data removed | **9m54s** |
+| `dpull real-focus:1.0.0` | container running, `RF_FOO=bar` preserved | **3m47s** |
+| `dverify real-focus:1.0.0` | 5/5 components OK (SHA-256 + gzip) | **4m11s** |
+| `dlist real-focus` | `1.0.0 LATEST`, 2.13 MiB | < 1s |
+
+The multi-workflow matrix was also started against real Drive twice but was
+**not completed**: with `--tpslimit=100` a 300-byte upload stalled, and with
+`--tpslimit=2` individual `lsjson --stat` calls took 24 s+ because of
+shared-client quota contention (the host also runs a long-lived
+`rclone mount googledrive:`). It was stopped after the first workflow; its
+isolated directory was purged. The local-backend matrix covers all workflows.
+This real-Drive limitation is environmental (shared OAuth client), not an
+application failure, and is reported as a validation gap for "full matrix on
+real Drive".
+
+## Real-world issues found and fixed during testing
+
+1. **5-minute stall on publish with retry-heavy rclone configs.** The user's
+   config had `--retries-sleep=60s` and `--retries=5`; deleting a temp file
+   that had just been moved spent 300 s retrying "not found". `update_latest`
+   no longer deletes after a successful move, and optional deletions probe
+   with `lsjson --stat` first.
+2. **GNU tar `-f /dev/stdin` mishandles short pipe reads.** Streaming into
+   `udocker load -i /dev/stdin` failed with "Unaligned block" whenever the
+   producer was slower than tar. `udocker load -` uses `tar -f -`, which is
+   correct; the load pipeline was switched.
+3. **Nested OCI index emitted by Docker 25+.** uDocker 1.3.17 cannot load it.
+   A streaming transcoder now selects the host platform and emits a flat OCI
+   index; legacy Docker-save archives get the `repositories` file uDocker
+   needs.
+4. **Platform-less OCI index entries.** Modern single-platform `docker save`
+   omits `platform`; the transcode filter now accepts unknown platform
+   metadata instead of rejecting valid archives.
+5. **Protected-path self-equality bug.** The cleanup code added an app-owned
+   instance directory to its own protected list, so the existing integration
+   test failed to delete it. The exact target is now excluded from the
+   protection check while ancestors like `$HOME`/`$CWD` remain protected.
+6. **Multi-consumer pipe wiring.** The second consumer of a download pipeline
+   inherited the parent's stdin instead of the first stage's stdout; fixed and
+   covered by a unit test.
+7. **Retry classification.** A dead rclone also makes `docker save` exit
+   non-zero (broken pipe). Transport failures now retry; only a failure with a
+   healthy downstream is treated as a non-retryable producer failure.
+8. **Concurrent `docker inspect` race.** `docker ps -aq` followed by batch
+   `docker inspect` failed when another process removed a container in
+   between. The manager now retries vanished IDs individually and surfaces
+   real daemon errors.
+9. **uDocker rejects `.` in names.** Restored names are sanitized with a short
+   hash while the instance directory keeps the normal name.
+10. **uDocker refuses to reload an existing tag.** Interrupted restores could
+    leave an unusable tag. Restores verify an existing image and reuse it, or
+    remove and reload it when verification fails.
+11. **Docker-committed runtime paths are mode 000** (`/proc`, `/sys`, `/dev`,
+    `/lib/modules`, `/etc/resolv.conf`, `/etc/host.conf`). uDocker push now
+    excludes these runtime-managed paths and records
+    `image.excluded_runtime_paths`; both runtimes recreate them at start.
+12. **uDocker bind mounts are not persisted by uDocker.** Restores write mount
+    metadata into the container directory; pushes recover it automatically.
+    External mounts with no metadata require `--mount`.
+
+## Compatibility decisions
+
+- **Docker push format is unchanged** (`docker save | pigz | rclone rcat`).
+  Existing Docker→Docker backups and commands keep working.
+- **uDocker push produces a portable single-layer Docker/OCI archive**
+  (`ddm-image-1`) accepted by both `docker load` and `udocker load`. Layer
+  history is not preserved; filesystem content and image config are.
+- **Manifest schema stays 1 with optional new fields.** Old manifests restore
+  unchanged. New fields: `runtime`, `image.id_kind`, `image.layer_sha256`,
+  `image.config_sha256`, `image.config_fingerprint`, `image.archive_format`,
+  `image.excluded_runtime_paths`.
+- **Cloud layout is unchanged** (`<env>/<tag>/`, `latest.json`,
+  `_staging/`, `complete.json`, `checksums.sha256`).
+- **uDocker volume semantics**: named volumes become bind-mounted directories
+  with identical data; restoring that backup on Docker mounts the same data
+  back at the original container paths as ordinary binds (the named-volume
+  identity is not part of a uDocker source). This is reported in manifest
+  notes.
+- **Docker `RootFS.Layers` / uDocker `rootfs.diff_ids`** are used to verify
+  portable image content after load, because containerd-mode Docker does not
+  preserve a config-digest image ID.
+- **uDocker file ownership** on restore is the invoking user (rootless
+  runtime); Docker-sourced numeric ownership is not reproduced on a uDocker
+  target. This is reported.
+
+## Not executed / unresolved validation gaps
+
+- **Real Google Drive full multi-workflow matrix**: not completed (shared
+  OAuth client throttling); a focused real-Drive Docker→Docker push/pull/
+  verify passed. OAuth expiry and injected rate-limit errors were simulated.
+- **100 GB** archives: not executed (512 MiB random + 8 GiB sparse executed).
+- **POSIX ACLs**: `setfacl`/`getfacl` are not installed on this host, so ACL
+  round-trips were not executed. `--acls` is passed to both tar backends; xattr
+  and sparse round-trips were executed.
+- **Docker versions other than 29.10.1** and **uDocker versions other than
+  1.3.17**: legacy Docker-save archives were simulated by rewriting the
+  manifest, not by running an older daemon. uDocker 1.2 uses the same CLI
+  surface but was not executed.
+- **Non-amd64 architectures** (arm64, ppc64le, s390x): the architecture
+  mismatch guard was tested; cross-architecture execution was not.
+- **Actual Kaggle notebook**: not available; the rootless PRoot/uDocker path is
+  the same mechanism and was executed on this host. No `/proc` restriction was
+  imposed during tests.
+- **SIGKILL during `dpull`**: stale-directory recovery was tested with a
+  synthetic incomplete marker; a real mid-download SIGKILL leaves a root-owned
+  partial directory under Docker that needs the documented cleanup.
+- **Partial cleanup failures** (e.g. immutable files): the code path returns
+  exit 4 with retained/failed lists, but a real immutable-file failure was not
+  executed.
+- **IPv6/SCTP port publishing** and Docker Swarm/rootless-Docker modes were not
+  tested.
+- **Google Drive >100 GB chunk-size tuning** is documented but not measured.
+
+## How to reproduce
+
+```bash
+# hermetic unit tests
+python3 -m unittest discover -s tests -v
+
+# Docker helper tests
+DDM_RUN_DOCKER_TESTS=1 python3 -m unittest tests.test_helpers -v
+
+# existing Docker end-to-end regression
+export DOCKER_DRIVE_REMOTE_ROOT=':local:/tmp/ddm-test'
+python3 tests/integration_test.py
+
+# full runtime matrix (add --large for 512MiB + 8GiB sparse)
+export DOCKER_DRIVE_UDOCKER="$(command -v udocker)"
+export DOCKER_DRIVE_REMOTE_ROOT=':local:/tmp/ddm-matrix'
+export DDM_TEST_CONFIRM=1
+python3 tests/runtime_matrix_test.py --large
 ```
 
-The application install (source, config, tests, preserved logs) is about 648 KiB.
-No `.tar`, `.tar.gz` or full image archive was left anywhere in the home tree.
+## Honest conclusion
 
-App-reported reclaimed space after verified publication:
-
-```text
-Debian v0.0.1: 61.06 MiB
-Debian v0.0.2: 38.51 MiB
-BusyBox port env: 176 KiB
-BusyBox file env: 240 KiB
-```
-
-The small numbers for BusyBox reflect shared image layers and tiny data sets.
-The Debian 0.0.1 figure reflects removal of the container writable layer and
-instance data while the shared Debian base layers remained.
-
-## What could not be tested safely
-
-These were not performed on the production server, or would require disruptive
-fault injection. They are documented as limitations and/or guarded in code:
-
-- Real network partition, Google Drive 5xx outage, or API key revocation
-  (upload failure was simulated with a failing rclone wrapper).
-- Docker daemon crash/restart during a backup.
-- Actual disk-full condition; space checks exist and are unit-covered only by
-  inspection.
-- Filesystem permission-denied scenarios.
-- Two servers pushing the same environment/tag simultaneously. There is no
-  remote mutex; the README documents this.
-- Non-local/external volume drivers (code fails safely).
-- tmpfs/socket/device mounts (code fails safely).
-- Privileged/device restore (guards require explicit flags; not exercised).
-- Real cross-platform restore (platform check tested by logic only).
-- Exec-form healthcheck restoration fidelity via Docker CLI (the committed
-  image preserves it; not separately asserted).
-- Real rclone crypt remote encryption.
-- Images larger than the tested 213 MiB uncompressed / 63 MiB compressed.
-
-## Defects found and corrected during testing
-
-1. rclone missing-directory exit codes were hidden by `--log-level ERROR`;
-   fixed to treat exit 3/4 as not-found.
-2. Volume restore attempted double gzip decompression; fixed to extract the
-   already-decompressed tar stream.
-3. Docker reports host architecture as `x86_64` while image manifests use
-   `amd64`; added architecture normalization.
-4. Per-instance network was looked up after the instance directory had been
-   deleted; moved lookup before deletion.
-5. Fast `dlist` used the wrong tree prefix for the latest reference; fixed and
-   verified `LATEST` output.
-6. A lock timeout could leave an empty run temp directory; run directory is now
-   created only after the lock is acquired.
-7. Dry-run described app-owned binds as “retained”; corrected to say they are
-   deleted with the app-owned instance.
-8. Progress output polluted non-TTY logs; progress is now TTY-only.
-9. Staging deep verification caused two full remote reads before publication;
-   default now verifies metadata/sizes in staging and does the mandatory full
-   SHA-256/gzip verification on the published copy once.
-10. Cleanup protected-path list contained a hard-coded user path; replaced with
-    configurable `cleanup.protected_paths` plus dynamic home/cwd/data/Docker
-    roots.
-
-## Cleanup performed
-
-All disposable test containers, volumes, networks, test images, local test
-directories, app test metadata, the failing rclone wrapper, and the isolated
-remote test directory were removed. The production `env-1` container is still
-running. Production `googledrive:gdrive/Docker-Images` is unchanged and empty.
+The four runtime workflows, legacy backups, streaming, integrity verification,
+interruption safety, locking, concurrency and the documented failure modes
+passed on this host with real Docker and real uDocker. Large-file behaviour was
+validated at 512 MiB/8 GiB with bounded memory and sparse preservation. It is
+**not** claimed that 100 GB transfers, real Google Drive throttling, ACLs,
+other uDocker versions or non-amd64 targets have been proven; those remain
+explicit validation gaps listed above.

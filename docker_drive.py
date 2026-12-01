@@ -30,6 +30,8 @@ Examples:
   dverify env-1:0.0.1
   dstatus
 
+Runtime:       Docker is used when operational, otherwise uDocker (auto-detected).
+               Force one with --runtime docker|udocker or DOCKER_DRIVE_RUNTIME.
 Configuration: ~/.local/share/docker-drive/config.json
 Remote:        resolved from config.json (default googledrive:gdrive/Docker-Images)
 """
@@ -46,11 +48,15 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("dpush", help="back up a container/environment and remove local resources",
-                       description="Commit, stream, verify and publish a Docker environment, then safely remove its local resources.",
+                       description="Commit, stream, verify and publish a Docker or uDocker environment, then safely remove its local resources.",
                        epilog=EPILOG_COMMON, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("target", metavar="<container>:<tag>", help="environment name and new immutable version tag")
     p.add_argument("--from", dest="from_container", metavar="CONTAINER",
                    help="explicit source container when multiple local instances exist")
+    p.add_argument("--runtime", choices=("auto", "docker", "udocker"), default=None,
+                   help="force a container runtime for this command (default: auto-detect)")
+    p.add_argument("--mount", action="append", metavar="HOST:CONTAINER[:ro]", default=[],
+                   help="uDocker only: explicitly include a bind mount (uDocker does not track mounts)")
     p.add_argument("--keep-local", action="store_true", help="do not remove the source container, image, volumes or bind data")
     p.add_argument("--dry-run", action="store_true", help="inspect and print the plan; make no changes")
     p.add_argument("--replace-incomplete", action="store_true",
@@ -61,7 +67,8 @@ def _parser() -> argparse.ArgumentParser:
                    help="explicitly authorize deletion of one external bind source (repeatable)")
     p.add_argument("--yes", action="store_true",
                    help="with --delete-binds, authorize all external bind deletions non-interactively")
-    p.add_argument("--stop-timeout", type=int, metavar="SECONDS", help="graceful Docker stop timeout")
+    p.add_argument("--stop-timeout", type=int, metavar="SECONDS",
+                   help="graceful container stop timeout (Docker or uDocker processes)")
     p.add_argument("--compression-level", type=int, choices=range(1, 10), metavar="1-9",
                    help="override configured compression level")
     p.add_argument("--lock-timeout", type=float, default=60, metavar="SECONDS")
@@ -82,6 +89,10 @@ def _parser() -> argparse.ArgumentParser:
                    help="restore privileged mode / dangerous capabilities / weak security options after review")
     p.add_argument("--allow-platform-mismatch", action="store_true",
                    help="allow restoring a backup built for another platform (requires binfmt/QEMU)")
+    p.add_argument("--replace-incomplete", action="store_true",
+                   help="replace a local restore directory left by an interrupted dpull")
+    p.add_argument("--runtime", choices=("auto", "docker", "udocker"), default=None,
+                   help="force a container runtime for this command (default: auto-detect)")
     p.add_argument("--lock-timeout", type=float, default=60, metavar="SECONDS")
     p.add_argument("--no-progress", action="store_true", help="disable transfer progress display")
     p.set_defaults(func=run_pull)
@@ -99,8 +110,11 @@ def _parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser("dstatus", help="show local and cloud status",
-                       description="Show local containers, managed mounts, cloud versions and local storage usage.",
+                       description="Show local containers, managed mounts, cloud versions and local storage usage. "
+                                   "Docker is used when operational, otherwise uDocker.",
                        epilog=EPILOG_COMMON, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--runtime", choices=("auto", "docker", "udocker"), default=None,
+                   help="force a container runtime for this command (default: auto-detect)")
     p.set_defaults(func=cmd_status)
     return parser
 
@@ -115,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
             config.compression_level = int(args.compression_level)
         if getattr(args, "stop_timeout", None):
             config.docker["stop_timeout_seconds"] = int(args.stop_timeout)
+            config.udocker["stop_timeout_seconds"] = int(args.stop_timeout)
         return int(args.func(args, config))
     except util.AppError as exc:
         print(f"\nERROR: {exc.message}", file=sys.stderr)

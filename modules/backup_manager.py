@@ -1,4 +1,11 @@
-"""`dpush` orchestration: inspect, commit, stream, verify, publish, clean up."""
+"""`dpush` orchestration: inspect, commit, stream, verify, publish, clean up.
+
+Works with both container runtimes:
+
+* Docker: commit the container, stream ``docker save`` (unchanged behaviour).
+* uDocker: build a portable single-layer image archive from the container
+  root filesystem (``ddm-image-1``), which both Docker and uDocker can load.
+"""
 
 from __future__ import annotations
 
@@ -12,12 +19,10 @@ import uuid
 from typing import Any, Optional
 
 from . import util
-from .docker_manager import DockerManager
 from .rclone_manager import RcloneManager
+from . import runtime as runtime_mod
 from . import stream
-from .version_manager import (
-    CloudStore, build_checksums, manifest_artifacts, parse_target, validate_env,
-)
+from .version_manager import CloudStore, build_checksums, parse_target
 from .volume_manager import MountPlan, analyze_mounts, find_instance_root, load_instance_meta
 from .cleanup import cleanup_local
 
@@ -36,7 +41,33 @@ def image_ref_for(config, env: str, tag: str) -> str:
     return ref
 
 
-def eligible_containers(docker: DockerManager, config, env: str) -> list[dict[str, Any]]:
+def parse_mount_spec(spec: str) -> dict[str, Any]:
+    """Parse --mount HOST:CONTAINER[:ro] into a Docker-like mount entry."""
+    parts = str(spec).split(":")
+    if len(parts) < 2 or len(parts) > 3:
+        raise util.UsageError(
+            f"invalid --mount value {spec!r}",
+            "Use HOST_PATH:CONTAINER_PATH[:ro].",
+        )
+    host, dest = parts[0], parts[1]
+    ro = len(parts) == 3 and parts[2].strip().lower() in ("ro", "readonly", "read-only")
+    if len(parts) == 3 and not ro:
+        raise util.UsageError(f"invalid --mount mode {parts[2]!r} (only 'ro' is supported)")
+    if not os.path.isabs(host):
+        raise util.UsageError(f"--mount host path must be absolute: {host!r}")
+    if not os.path.isabs(dest):
+        raise util.UsageError(f"--mount container path must be absolute: {dest!r}")
+    return {
+        "Type": "bind",
+        "Source": host,
+        "Destination": dest,
+        "RW": not ro,
+        "Mode": "ro" if ro else "rw",
+        "Name": "",
+    }
+
+
+def eligible_containers(docker: Any, config, env: str) -> list[dict[str, Any]]:
     out = []
     for c in docker.inspect_all_containers():
         name = docker.container_name(c)
@@ -48,7 +79,7 @@ def eligible_containers(docker: DockerManager, config, env: str) -> list[dict[st
     return sorted(out, key=lambda c: docker.container_name(c))
 
 
-def select_source(docker: DockerManager, config, env: str, from_name: Optional[str]) -> dict[str, Any]:
+def select_source(docker: Any, config, env: str, from_name: Optional[str]) -> dict[str, Any]:
     if from_name:
         if not docker.container_exists(from_name):
             raise util.ConflictError(f"source container not found: {from_name}")
@@ -127,14 +158,19 @@ def resolve_bind_authorizations(args, config, docker, c, plans: list[MountPlan],
     return authorized
 
 
-def _container_config(c: dict[str, Any], docker: DockerManager, plans: list[MountPlan],
-                      committed_id: str, image_ref: str, manifest_extra: dict[str, Any]) -> dict[str, Any]:
+def _container_config(c: dict[str, Any], docker: Any, plans: list[MountPlan],
+                      committed_id: Optional[str], image_ref: str,
+                      manifest_extra: dict[str, Any]) -> dict[str, Any]:
     cfg = c.get("Config") or {}
     host = c.get("HostConfig") or {}
     networks = (c.get("NetworkSettings") or {}).get("Networks") or {}
     return {
         "schema_version": util.SCHEMA_VERSION,
         "captured_at": util.utc_now(),
+        "runtime": {
+            "name": getattr(docker, "name", "docker"),
+            "label": manifest_extra.get("runtime_label", ""),
+        },
         "container": {
             "id": c.get("Id"),
             "name": docker.container_name(c),
@@ -178,7 +214,7 @@ def _container_config(c: dict[str, Any], docker: DockerManager, plans: list[Moun
                 "ExtraHosts", "GroupAdd", "LogConfig", "Init", "IpcMode", "PidMode",
                 "UTSMode", "UsernsMode", "CgroupnsMode", "OomScoreAdj", "AutoRemove",
             )
-        },
+        } if getattr(docker, "name", "docker") == "docker" else {},
         "mounts": [p.to_manifest() for p in plans],
         "networks": {name: {"aliases": (meta or {}).get("Aliases") or [], "ip": (meta or {}).get("IPAddress")}
                      for name, meta in networks.items()},
@@ -188,18 +224,40 @@ def _container_config(c: dict[str, Any], docker: DockerManager, plans: list[Moun
     }
 
 
-def _restore_notes(plans: list[MountPlan]) -> list[str]:
-    notes = [
-        "Named/anonymous volumes are restored as bind-backed local Docker volumes under volumes/.",
-        "Bind mounts are rebased under binds/; original absolute host paths are never written during restore.",
-        "The container is attached to a new per-instance bridge network; the original network name is not reused.",
-    ]
-    if any(p.kind == "volume" for p in plans):
-        notes.append("Volume archives are extracted by a root helper container to preserve numeric UID/GID, ACLs and xattrs.")
+def _restore_notes(plans: list[MountPlan], runtime_name: str) -> list[str]:
+    notes = []
+    if runtime_name == "docker":
+        notes.append("Named/anonymous volumes are restored as bind-backed local Docker volumes under volumes/.")
+        notes.append("Bind mounts are rebased under binds/; original absolute host paths are never written during restore.")
+        notes.append("The container is attached to a new per-instance bridge network; the original network name is not reused.")
+        if any(p.kind == "volume" for p in plans):
+            notes.append("Volume archives are extracted by a root helper container to preserve numeric UID/GID, ACLs and xattrs.")
+    else:
+        notes.append("uDocker has no named volumes or networks: persistent data is restored into volumes/ and binds/ "
+                     "directories and re-attached as bind mounts at run time.")
+        notes.append("Restoring this backup with Docker mounts the restored volumes/ and binds/ data at the "
+                     "original container paths (the original named-volume identity is not part of a uDocker source).")
     return notes
 
 
-def _unsupported(c: dict[str, Any]) -> list[str]:
+def _unsupported(c: dict[str, Any], runtime_name: str) -> list[str]:
+    if runtime_name != "docker":
+        out = [
+            "uDocker does not persist the environment variables, user, working directory or "
+            "command passed to 'udocker run': only the image configuration embedded in the "
+            "container is captured.",
+            "uDocker has no named volumes, networks, port publishing registry, restart policy, "
+            "resource limits, health checks, device mappings or capabilities.",
+        ]
+        inst = (c.get("udocker") or {}).get("instance") or {}
+        if not inst:
+            out.append("No docker-drive restore metadata was found for this container, so external "
+                       "bind mounts could not be discovered automatically (uDocker does not track them). "
+                       "Use --mount HOST:CONTAINER[:ro] to include them explicitly.")
+        out.append("Runtime-managed paths (/proc, /sys, /dev, /lib/modules, /etc/resolv.conf, "
+                   "/etc/host.conf) are excluded from image archives; uDocker/Docker recreate them "
+                   "at container start.")
+        return out
     host = c.get("HostConfig") or {}
     out = []
     if host.get("AutoRemove"):
@@ -219,10 +277,25 @@ def _unsupported(c: dict[str, Any]) -> list[str]:
     return out
 
 
+def _platform_for(docker: Any, source: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (platform, architecture, os) for the source environment."""
+    if getattr(docker, "name", "docker") == "udocker":
+        meta = (source.get("udocker") or {}).get("meta") or {}
+        arch = str(meta.get("architecture") or "")
+        os_name = str(meta.get("os") or "linux")
+        return f"{os_name}/{arch}" if arch else f"{os_name}/unknown", arch, os_name
+    info = docker.inspect_image(source.get("Image") or (source.get("Config") or {}).get("Image") or "")
+    arch = str(info.get("Architecture") or "")
+    os_name = str(info.get("Os") or "linux")
+    return f"{os_name}/{arch}", arch, os_name
+
+
 def run_push(args, config) -> int:
     started = time.monotonic()
     env, tag = parse_target(args.target)
-    docker = DockerManager(config)
+    session = runtime_mod.detect_runtime(config, preference=getattr(args, "runtime", None))
+    docker = session.manager
+    runtime_name = session.name
     rclone = RcloneManager(config)
     cloud = CloudStore(rclone)
     image_ref = image_ref_for(config, env, tag)
@@ -235,22 +308,34 @@ def run_push(args, config) -> int:
     stopped = False
     committed_id: Optional[str] = None
     committed_info: Optional[dict[str, Any]] = None
-    source_image_info: Optional[dict[str, Any]] = None
     published = False
     cleanup_done = False
     local_manifest_bytes = b""
     local_checksums_bytes = b""
+    image_manifest: dict[str, Any] = {}
 
     with util.FileLock(config.lock_path(env), timeout=float(getattr(args, "lock_timeout", 60))):
         run_tmp = os.path.join(config.tmp_dir, run_id)
         os.makedirs(run_tmp, mode=0o700, exist_ok=True)
         try:
             # [1/8]
-            util.print_step(1, 8, "Inspecting container and mounts")
+            util.print_step(1, 8, f"Inspecting container and mounts ({session.label()})")
             docker.daemon_ok()
             source = select_source(docker, config, env, getattr(args, "from_container", None))
             source_name = docker.container_name(source)
             source = docker.inspect_container_with_size(source_name)
+            if runtime_name == "udocker":
+                extra_mounts = []
+                for spec in getattr(args, "mount", None) or []:
+                    extra_mounts.append(parse_mount_spec(spec))
+                if extra_mounts:
+                    source.setdefault("Mounts", [])
+                    source["Mounts"] = list(source["Mounts"]) + extra_mounts
+            elif getattr(args, "mount", None):
+                raise util.UsageError(
+                    "--mount is only needed for uDocker; Docker mounts are discovered automatically",
+                    "Remove --mount and rely on the container's inspected mounts.",
+                )
             labels = (source.get("Config") or {}).get("Labels") or {}
             was_running = bool((source.get("State") or {}).get("Running"))
             plans = analyze_mounts(source, docker)
@@ -258,6 +343,9 @@ def run_push(args, config) -> int:
             print(f"  Source      : {source_name} ({'running' if was_running else 'stopped'})")
             print(f"  Mounts      : {len([p for p in plans if p.kind == 'volume'])} volume(s), "
                   f"{len([p for p in plans if p.kind == 'bind'])} bind(s)")
+            if runtime_name != "docker" and not ((source.get("udocker") or {}).get("instance") or {}).get("mounts_meta"):
+                print("  Note        : uDocker does not track bind mounts; only docker-drive restore "
+                      "metadata and --mount entries are captured.")
             if bind_external:
                 print(f"  External binds: {len(bind_external)} (retained unless explicitly authorized)")
             authorized = resolve_bind_authorizations(
@@ -266,11 +354,9 @@ def run_push(args, config) -> int:
             )
 
             # [2/8]
-            util.print_step(2, 8, "Validating Docker, Google Drive and version")
-            source_image_info = docker.inspect_image(source.get("Image") or (source.get("Config") or {}).get("Image") or "")
-            platform = f"{source_image_info.get('Os')}/{source_image_info.get('Architecture')}"
+            util.print_step(2, 8, "Validating runtime, Google Drive and version")
+            platform, architecture, os_name = _platform_for(docker, source)
             if getattr(args, "dry_run", False):
-                cloud_copy = None
                 cloud_ok = rclone.stat(config.remote_root) is not None
                 if not cloud_ok:
                     raise util.AppError(f"remote directory does not exist: {config.remote_root}")
@@ -299,10 +385,11 @@ def run_push(args, config) -> int:
             if getattr(args, "dry_run", False):
                 print("\nDRY RUN — no container, image, volume or remote object will be modified.\n")
                 print("Planned backup components:")
-                print(f"  image.tar.gz            {util.format_bytes(int(source_image_info.get('Size') or 0))} (uncompressed)")
+                image_hint = (f"{util.format_bytes(int(source.get('SizeRw') or 0))} (root filesystem)"
+                              if runtime_name == "udocker" else "docker save archive")
+                print(f"  image.tar.gz            {image_hint}")
                 for p in plans:
-                    kind = p.kind
-                    print(f"  {p.archive_rel:<24} {p.destination} ({kind}{', read-only' if p.read_only else ''})")
+                    print(f"  {p.archive_rel:<24} {p.destination} ({p.kind}{', read-only' if p.read_only else ''})")
                 print("\nExternal bind cleanup:")
                 for p in plans:
                     if p.kind == "bind":
@@ -317,33 +404,90 @@ def run_push(args, config) -> int:
                 return util.EXIT_OK
 
             # [3/8]
-            util.print_step(3, 8, "Stopping container and committing image")
-            if was_running:
-                docker.stop(source_name, timeout=int(config.docker.get("stop_timeout_seconds", 30)))
-                stopped = True
-                print(f"  Stopped {source_name}")
-            try:
-                committed_id = docker.commit(source_name, image_ref)
-                committed_info = docker.inspect_image(committed_id)
-                print(f"  Committed   : {committed_id[:19]} -> {image_ref}")
-            except Exception:
-                if stopped and was_running:
-                    with __import__("contextlib").suppress(Exception):
-                        docker.start(source_name)
-                raise
+            if runtime_name == "docker":
+                util.print_step(3, 8, "Stopping container and committing image")
+                if was_running:
+                    docker.stop(source_name, timeout=int(config.docker.get("stop_timeout_seconds", 30)))
+                    stopped = True
+                    print(f"  Stopped {source_name}")
+                try:
+                    committed_id = docker.commit(source_name, image_ref)
+                    committed_info = docker.inspect_image(committed_id)
+                    print(f"  Committed   : {committed_id[:19]} -> {image_ref}")
+                except Exception:
+                    if stopped and was_running:
+                        with util.suppress(Exception):
+                            docker.start(source_name)
+                    raise
+            else:
+                util.print_step(3, 8, "Stopping container processes")
+                pids = docker.running_pids(source.get("udocker", {}).get("container_dir", ""))
+                if pids:
+                    docker.stop(source_name, timeout=int(config.udocker.get("stop_timeout_seconds", 30)))
+                    stopped = True
+                    print(f"  Stopped {source_name} (pid {', '.join(str(p) for p in pids)})")
+                else:
+                    print("  No running process detected for this container")
 
             # [4/8]
             util.print_step(4, 8, "Streaming image to Google Drive")
             image_rel = "image.tar.gz"
             image_remote = staging_remote + "/" + image_rel
+            producer_meta: dict[str, Any] = {}
+            if runtime_name == "docker":
+                producer = docker.save_cmd(image_ref)
+                producer_extra: dict[str, Any] = {"kind": "docker-save", "meta_out": ""}
+            else:
+                producer, producer_extra = docker.image_producer_command(
+                    config, image_ref, run_tmp, source=source)
+                producer_meta = producer_extra
             image_result = stream.upload_stream(
-                config, docker.save_cmd(image_ref), image_remote, "image",
+                config, producer, image_remote, "image",
                 retries=int(config.rclone.get("retries", 3) or 1),
                 progress_enabled=progress, run_id=run_id,
             )
             print(f"  Uploaded    : {util.format_bytes(image_result.compressed_size)} "
                   f"({util.format_bytes(image_result.compressed_size / max(0.001, image_result.elapsed))}/s, "
                   f"{util.format_duration(image_result.elapsed)})")
+            if runtime_name == "docker":
+                image_size = int((committed_info or {}).get("Size") or 0)
+                image_manifest = {
+                    "id": committed_id,
+                    "id_kind": "strict",
+                    "local_ref": image_ref,
+                    "archive": image_rel,
+                    "compressed_size": image_result.compressed_size,
+                    "sha256": image_result.sha256,
+                    "uncompressed_size": image_size,
+                    "architecture": (committed_info or {}).get("Architecture"),
+                    "os": (committed_info or {}).get("Os"),
+                    "platform": platform,
+                    "archive_format": "docker-save",
+                    "runtime": "docker",
+                }
+            else:
+                arch_meta = docker.image_archive_meta(producer_extra.get("meta_out", ""))
+                image_size = int(arch_meta.get("layer_size") or 0)
+                image_manifest = {
+                    "id": "sha256:" + str(arch_meta.get("config_sha256") or ""),
+                    "id_kind": "content",
+                    "local_ref": image_ref,
+                    "archive": image_rel,
+                    "compressed_size": image_result.compressed_size,
+                    "sha256": image_result.sha256,
+                    "uncompressed_size": image_size,
+                    "architecture": architecture,
+                    "os": os_name,
+                    "platform": platform,
+                    "archive_format": "ddm-image-1",
+                    "layer_sha256": arch_meta.get("layer_sha256"),
+                    "config_sha256": arch_meta.get("config_sha256"),
+                    "config_fingerprint": arch_meta.get("config_fingerprint"),
+                    "runtime": "udocker",
+                    "excluded_runtime_paths": list(getattr(docker, "EXCLUDED_RUNTIME_PATHS", ())),
+                }
+                print(f"  Image layer : {str(arch_meta.get('layer_sha256'))[:19]} "
+                      f"({util.format_bytes(image_size)} uncompressed)")
             artifacts = [{
                 "path": image_rel,
                 "sha256": image_result.sha256,
@@ -384,10 +528,12 @@ def run_push(args, config) -> int:
                 source, docker, plans, committed_id, image_ref,
                 {
                     "platform": platform,
-                    "architecture": committed_info.get("Architecture"),
-                    "os": committed_info.get("Os"),
+                    "architecture": architecture,
+                    "os": os_name,
+                    "runtime_label": session.label(),
                 },
             )
+            cfg_obj["runtime"]["detected"] = session.manifest_block()
             cfg_path = os.path.join(run_tmp, "container-config.json")
             util.atomic_write_json(cfg_path, cfg_obj, mode=0o600)
             cfg_sha = util.sha256_file(cfg_path)
@@ -396,7 +542,6 @@ def run_push(args, config) -> int:
             artifacts.append({"path": "container-config.json", "sha256": cfg_sha, "size": cfg_size, "kind": "config"})
 
             # Manifest (small local metadata file only).
-            image_size = int(committed_info.get("Size") or 0)
             required_disk = image_size + total_mount_raw + 512 * 1024 * 1024
             manifest = {
                 "schema_version": util.SCHEMA_VERSION,
@@ -405,6 +550,7 @@ def run_push(args, config) -> int:
                 "version": tag,
                 "backup_status": "complete",
                 "created_at": util.utc_now(),
+                "runtime": session.manifest_block(),
                 "source_container": {
                     "name": source_name,
                     "id": source.get("Id"),
@@ -413,20 +559,10 @@ def run_push(args, config) -> int:
                     "was_running": was_running,
                     "writable_layer_bytes": int(source.get("SizeRw") or 0),
                 },
-                "image": {
-                    "id": committed_id,
-                    "local_ref": image_ref,
-                    "archive": image_rel,
-                    "compressed_size": image_result.compressed_size,
-                    "sha256": image_result.sha256,
-                    "uncompressed_size": image_size,
-                    "architecture": committed_info.get("Architecture"),
-                    "os": committed_info.get("Os"),
-                    "platform": platform,
-                },
+                "image": image_manifest,
                 "platform": platform,
-                "architecture": committed_info.get("Architecture"),
-                "os": committed_info.get("Os"),
+                "architecture": architecture,
+                "os": os_name,
                 "mounts": mount_entries,
                 "artifacts": sorted(artifacts, key=lambda x: x["path"]),
                 "container_config": {
@@ -443,10 +579,10 @@ def run_push(args, config) -> int:
                     "required_disk_bytes": required_disk,
                     "image_size_bytes": image_size,
                     "mounts_uncompressed_bytes": total_mount_raw,
-                    "network_mode": "isolated-per-instance",
+                    "network_mode": "isolated-per-instance" if runtime_name == "docker" else "udocker-bind",
                 },
-                "notes": _restore_notes(plans),
-                "unsupported": _unsupported(source),
+                "notes": _restore_notes(plans, runtime_name),
+                "unsupported": _unsupported(source, runtime_name),
                 "labels": {
                     "source": labels,
                 },
@@ -498,6 +634,7 @@ def run_push(args, config) -> int:
                 "complete_id": uuid.uuid4().hex,
                 "published_at": util.utc_now(),
                 "tool_version": util.TOOL_VERSION,
+                "runtime": runtime_name,
             }
             cloud.write_complete(env, tag, complete_payload)
             published = True
@@ -523,7 +660,7 @@ def run_push(args, config) -> int:
                 cleanup_result = cleanup_local(
                     config, docker, source, plans,
                     committed_image_ref=image_ref,
-                    committed_image_id=committed_id,
+                    committed_image_id=committed_id or "",
                     authorized_bind_paths=authorized,
                 )
                 cleanup_done = True
@@ -544,6 +681,7 @@ def run_push(args, config) -> int:
 
             elapsed = time.monotonic() - started
             print("\nSUCCESS\n")
+            util.print_kv("Runtime", session.label())
             util.print_kv("Environment", env)
             util.print_kv("Version", tag)
             util.print_kv("Cloud backup", "Verified (all artifacts SHA-256 checked remotely)")
@@ -563,14 +701,14 @@ def run_push(args, config) -> int:
             # Never delete source data on failure. Remove only staging/temp and the
             # derived committed image; restore the source to its prior running state.
             if not published and not getattr(args, "dry_run", False):
-                with __import__("contextlib").suppress(Exception):
+                with util.suppress(Exception):
                     rclone.purge(staging_remote)
                 if committed_id and not cleanup_done:
-                    with __import__("contextlib").suppress(Exception):
+                    with util.suppress(Exception):
                         if not docker.image_users(committed_id):
                             docker.remove_image(image_ref)
             if stopped and was_running and source is not None and not cleanup_done:
-                with __import__("contextlib").suppress(Exception):
+                with util.suppress(Exception):
                     docker.start(docker.container_name(source))
             if isinstance(exc, util.AppError):
                 raise
@@ -579,5 +717,5 @@ def run_push(args, config) -> int:
             raise
         finally:
             shutil.rmtree(run_tmp, ignore_errors=True)
-            with __import__("contextlib").suppress(Exception):
+            with util.suppress(Exception):
                 rclone.purge(staging_remote)

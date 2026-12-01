@@ -4,18 +4,72 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import socket
 import subprocess
 from typing import Any, Iterable, Optional
 
 from . import util
+from .image_archive import _config_fingerprint as image_config_fingerprint
 
 
 class DockerManager:
+    name = "docker"
+
     def __init__(self, config):
         self.config = config
         self._helper: Optional[str] = None
+        self._server_version: Optional[str] = None
+
+    def runtime_label(self) -> str:
+        if self._server_version is None:
+            try:
+                p = self.run(["version", "--format", "{{.Server.Version}}"], check=False)
+                self._server_version = p.stdout.decode().strip() if p.returncode == 0 else ""
+            except util.AppError:
+                self._server_version = ""
+        return f"Docker {self._server_version}".strip()
+
+    def storage_root(self) -> str:
+        return self.docker_root()
+
+    # ------------------------------------------------- runtime-independent API
+    def load_image_pipeline(self, image_ref: str, *, archive_format: str = "",
+                            platform: str = "") -> list[list[str]]:
+        return [self.load_cmd()]
+
+    def image_producer_command(self, config, image_ref: str, run_tmp: str, *,
+                               source: Optional[dict[str, Any]] = None
+                               ) -> tuple[list[str], dict[str, Any]]:
+        return self.save_cmd(image_ref), {"meta_out": "", "kind": "docker-save"}
+
+    def image_archive_meta(self, path: str) -> dict[str, Any]:
+        return {}
+
+    def verify_loaded_image(self, image_ref: str, expected: dict[str, Any],
+                            container_cfg: Optional[dict[str, Any]] = None) -> None:
+        info = self.inspect_image(image_ref)
+        id_kind = str(expected.get("id_kind") or "strict")
+        expected_id = str(expected.get("id") or "")
+        if id_kind == "strict" and expected_id:
+            if info.get("Id") != expected_id:
+                raise util.VerifyError(
+                    f"loaded image ID mismatch: expected {expected_id}, got {info.get('Id')} for {image_ref}"
+                )
+        layer_sha = str(expected.get("layer_sha256") or "")
+        if layer_sha:
+            layers = [str(x) for x in ((info.get("RootFS") or {}).get("Layers") or [])]
+            if f"sha256:{layer_sha}" not in layers:
+                raise util.VerifyError(
+                    f"loaded image content mismatch for {image_ref}: expected layer {layer_sha} "
+                    f"not present in {', '.join(layers) or 'no layers'}"
+                )
+        fingerprint = str(expected.get("config_fingerprint") or "")
+        if fingerprint:
+            actual = image_config_fingerprint({"config": info.get("Config") or {}})
+            if actual != fingerprint:
+                raise util.VerifyError(
+                    f"loaded image configuration mismatch for {image_ref} "
+                    f"(fingerprint {actual[:16]} != expected {fingerprint[:16]})"
+                )
 
     # ------------------------------------------------------------------ basics
     def _cmd(self, args: Iterable[str]) -> list[str]:
@@ -52,7 +106,7 @@ class DockerManager:
             raise util.AppError(f"unexpected JSON from docker {' '.join(args)[:80]}") from exc
 
     def daemon_ok(self) -> None:
-        p = self.run(["info"], check=False)
+        p = self.run(["info"], check=False, timeout=60)
         if p.returncode != 0:
             raise util.AppError(
                 "Docker daemon is not reachable:\n" + p.stderr.decode(errors="replace")[-2000:],
@@ -117,7 +171,30 @@ class DockerManager:
         ids = [x for x in p.stdout.decode().split() if x]
         if not ids:
             return []
-        return self.run_json(["inspect"] + ids) or []
+        batch = self.run(["inspect"] + ids, check=False)
+        if batch.returncode == 0:
+            try:
+                return json.loads(batch.stdout) or []
+            except json.JSONDecodeError:
+                pass
+        # Another docker-drive process (different environment) may remove a
+        # container between `ps` and `inspect`; that is not an error.  Retry
+        # one by one and tolerate vanished IDs, but surface real daemon errors.
+        out: list[dict[str, Any]] = []
+        for cid in ids:
+            q = self.run(["inspect", "--type", "container", cid], check=False)
+            if q.returncode != 0:
+                detail = q.stderr.decode(errors="replace").lower()
+                if "no such" in detail or "not found" in detail:
+                    continue
+                raise util.AppError(f"cannot inspect container {cid}:\n{detail[-2000:]}")
+            try:
+                data = json.loads(q.stdout)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data, list):
+                out.extend(x for x in data if isinstance(x, dict))
+        return out
 
     def list_images(self) -> list[dict[str, Any]]:
         p = self.run(["images", "--format", "{{json .}}"])
@@ -444,32 +521,10 @@ class DockerManager:
         return result
 
     def host_port_free(self, host_ip: str, port: int, proto: str) -> bool:
-        if port <= 0:
-            return True
-        ip = host_ip or "0.0.0.0"
-        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-        socktype = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
-        s = socket.socket(family, socktype)
-        try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind((ip, port))
-            return True
-        except OSError:
-            return False
-        finally:
-            s.close()
+        return util.host_port_free(host_ip, port, proto)
 
     def find_free_port(self, host_ip: str, proto: str = "tcp") -> int:
-        ip = host_ip or "0.0.0.0"
-        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-        socktype = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
-        s = socket.socket(family, socktype)
-        try:
-            s.bind((ip, 0))
-            port = s.getsockname()[1]
-            return int(port)
-        finally:
-            s.close()
+        return util.find_free_port(host_ip, proto)
 
     # ------------------------------------------------------------------ stats
     def container_sizes(self) -> dict[str, int]:

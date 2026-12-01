@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from typing import Any, Optional
 
@@ -160,7 +159,17 @@ class RcloneManager:
                 f"cannot write remote file {remote_path}:\n{p.stderr.decode(errors='replace')[-2000:]}"
             )
 
-    def delete_file(self, path: str) -> None:
+    def delete_file(self, path: str, *, missing_ok: bool = True,
+                    skip_if_missing: bool = False) -> None:
+        """Delete one remote file.
+
+        ``skip_if_missing`` probes with a cheap ``lsjson --stat`` first: with
+        retry-heavy rclone configurations (``--retries-sleep``) deleting an
+        absent file can otherwise block for minutes while rclone retries a
+        "not found" error.  Used for best-effort cleanup of temp objects.
+        """
+        if skip_if_missing and self.stat(path) is None:
+            return
         p = self._run(["deletefile", path], check=False)
         if p.returncode not in (0, 3, 4):
             detail = (p.stderr or "").lower()
@@ -168,7 +177,7 @@ class RcloneManager:
                 raise util.AppError(f"cannot delete remote file {path}:\n{p.stderr[-2000:]}")
         elif p.returncode == 4:
             detail = (p.stderr or "").lower()
-            if "not found" not in detail:
+            if "not found" not in detail and not missing_ok:
                 raise util.AppError(f"cannot delete remote file {path}:\n{p.stderr[-2000:]}")
 
     def purge(self, path: str) -> None:
@@ -207,10 +216,11 @@ class RcloneManager:
             return 0
 
     def hash_remote(self, path: str, *, verify_gzip: bool = False, progress_enabled: Optional[bool] = None,
-                    label: str = "verify") -> tuple[int, str]:
+                    label: str = "verify", expected_size: Optional[int] = None) -> tuple[int, str]:
         return stream.hash_remote(
             self.config, path,
             verify_gzip=verify_gzip,
             progress_enabled=progress_enabled,
             label=label,
+            expected_size=expected_size,
         )

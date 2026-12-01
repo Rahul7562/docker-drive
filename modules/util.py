@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -23,8 +24,10 @@ import time
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
 APP_NAME = "docker-drive"
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "2.0.0"
 SCHEMA_VERSION = 1
+
+suppress = contextlib.suppress
 
 # Exit codes (documented in README).
 EXIT_OK = 0
@@ -165,6 +168,36 @@ def json_bytes(obj: Any) -> bytes:
 
 def which(cmd: str) -> Optional[str]:
     return shutil.which(cmd)
+
+
+def host_port_free(host_ip: str, port: int, proto: str) -> bool:
+    """True when the host can bind the given address/port."""
+    if port <= 0:
+        return True
+    ip = host_ip or "0.0.0.0"
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    socktype = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    s = socket.socket(family, socktype)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((ip, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def find_free_port(host_ip: str, proto: str = "tcp") -> int:
+    ip = host_ip or "0.0.0.0"
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    socktype = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    s = socket.socket(family, socktype)
+    try:
+        s.bind((ip, 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
 
 
 def command_version(cmd: Sequence[str]) -> str:

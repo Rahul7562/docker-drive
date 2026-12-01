@@ -21,6 +21,7 @@ sys.path.insert(0, BASE)
 
 from modules.config import load_config  # noqa: E402
 from modules.docker_manager import DockerManager  # noqa: E402
+from modules.udocker_manager import UdockerManager  # noqa: E402
 
 
 @unittest.skipUnless(os.environ.get("DDM_RUN_DOCKER_TESTS") == "1",
@@ -32,7 +33,7 @@ class TestTarHelpers(unittest.TestCase):
         cls.docker = DockerManager(cls.config)
         cls.docker.daemon_ok()
         cls.docker.ensure_helper_image()
-        cls.root = tempfile.mkdtemp(prefix="ddm-helpers-", dir="/tmp/opencode")
+        cls.root = tempfile.mkdtemp(prefix="ddm-helpers-")
 
     @classmethod
     def tearDownClass(cls):
@@ -85,6 +86,99 @@ class TestTarHelpers(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.root, "escape.txt")))
         self.assertFalse(os.path.exists("/tmp/ddm-escape-test.txt"))
+
+
+class TestHostTarHelpers(unittest.TestCase):
+    """uDocker uses host GNU tar; verify sparse fidelity and tar safety."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.config = load_config()
+        cls.udocker = UdockerManager(cls.config)
+        cls.root = tempfile.mkdtemp(prefix="ddm-hosttar-")
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            shutil.rmtree(cls.root)
+        except OSError:
+            pass
+
+    def _extract(self, target: str, archive: bytes):
+        proc = subprocess.Popen(self.udocker.extract_cmd(target),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                preexec_fn=self.udocker.extract_preexec())
+        _, err = proc.communicate(archive)
+        return proc.returncode, err.decode(errors="replace")
+
+    def test_sparse_and_xattr_roundtrip(self):
+        src = os.path.join(self.root, "src")
+        dst = os.path.join(self.root, "dst")
+        os.makedirs(src)
+        os.makedirs(dst)
+        path = os.path.join(src, "sparse.bin")
+        with open(path, "wb") as fh:
+            fh.write(b"START")
+            fh.seek(20 * 1024 * 1024 - 3)
+            fh.write(b"END")
+        try:
+            os.setxattr(path, b"user.ddm-test", b"value")
+            xattr_supported = True
+        except OSError:
+            xattr_supported = False
+        tar = subprocess.Popen(self.udocker.tar_create_cmd(bind_path=src),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        gz = subprocess.run(["pigz", "-1"], stdin=tar.stdout, stdout=subprocess.PIPE,
+                            check=True)
+        tar.stderr.read()
+        self.assertEqual(tar.wait(), 0)
+        plain = subprocess.run(["pigz", "-dc"], input=gz.stdout,
+                               stdout=subprocess.PIPE, check=True).stdout
+        rc, err = self._extract(dst, plain)
+        self.assertEqual(rc, 0, err)
+        out = os.path.join(dst, "sparse.bin")
+        self.assertEqual(os.path.getsize(out), 20 * 1024 * 1024)
+        with open(out, "rb") as fh:
+            self.assertEqual(fh.read(5), b"START")
+            fh.seek(-3, os.SEEK_END)
+            self.assertEqual(fh.read(), b"END")
+        if xattr_supported:
+            self.assertEqual(os.getxattr(out, b"user.ddm-test"), b"value")
+
+    def test_host_tar_rejects_dotdot_members(self):
+        archive = os.path.join(self.root, "evil1.tar")
+        with tarfile.open(archive, "w") as tf:
+            data = b"escape"
+            info = tarfile.TarInfo("../escaped.txt")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        target = os.path.join(self.root, "evil-target")
+        os.makedirs(target)
+        with open(archive, "rb") as fh:
+            rc, err = self._extract(target, fh.read())
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "escaped.txt")))
+
+    def test_host_tar_rejects_symlink_escape(self):
+        outside = os.path.join(self.root, "outside")
+        os.makedirs(outside)
+        archive = os.path.join(self.root, "evil2.tar")
+        with tarfile.open(archive, "w") as tf:
+            link = tarfile.TarInfo("link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = outside
+            tf.addfile(link)
+            data = b"pwned"
+            info = tarfile.TarInfo("link/evil.txt")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        target = os.path.join(self.root, "evil2-target")
+        os.makedirs(target)
+        with open(archive, "rb") as fh:
+            rc, err = self._extract(target, fh.read())
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(os.path.exists(os.path.join(outside, "evil.txt")))
 
 
 if __name__ == "__main__":
