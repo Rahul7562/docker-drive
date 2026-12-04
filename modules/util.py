@@ -1,8 +1,7 @@
 """Shared utilities for Docker Drive Manager.
 
 Standard library only.  All user-facing errors derive from AppError so the CLI
-can map failures to meaningful exit codes without leaking tracebacks.
-"""
+can map failures to meaningful exit codes without leaking tracebacks."""
 
 from __future__ import annotations
 
@@ -23,7 +22,7 @@ import time
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
 APP_NAME = "docker-drive"
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 SCHEMA_VERSION = 1
 
 # Exit codes (documented in README).
@@ -277,33 +276,76 @@ class Progress:
 
 
 class FileLock:
-    """Advisory local lock; prevents concurrent operations on one environment."""
+    """Advisory local lock; prevents concurrent operations on an environment or remote."""
 
-    def __init__(self, path: str, timeout: float = 60.0):
+    def __init__(
+        self,
+        path: str,
+        timeout: float = 60.0,
+        *,
+        label: str = "",
+        operation: str = "",
+        notify_wait: bool = False,
+    ):
         self.path = path
         self.timeout = timeout
+        self.label = label
+        self.operation = operation
+        self.notify_wait = notify_wait
         self._fh = None
+
+    def _read_holder(self) -> str:
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
 
     def __enter__(self) -> "FileLock":
         ensure_dir(os.path.dirname(self.path), mode=0o700)
         self._fh = open(self.path, "a+", encoding="utf-8")
-        deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise LockError(
-                        f"another operation holds the lock: {self.path}",
-                        hint="Wait for it to finish, or remove a stale lock only after checking no process is active.",
-                    )
-                time.sleep(0.5)
+        try:
+            deadline = time.monotonic() + self.timeout
+            notified = False
+            while True:
+                try:
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    if not notified and self.notify_wait:
+                        holder = self._read_holder()
+                        desc = self.label or self.path
+                        extra = f" ({holder})" if holder else ""
+                        print(
+                            f"Waiting for another docker-drive operation on {desc}{extra} "
+                            f"[timeout {int(self.timeout)}s]...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        notified = True
+                    if time.monotonic() >= deadline:
+                        holder = self._read_holder()
+                        detail = f" ({holder})" if holder else ""
+                        raise LockError(
+                            f"another operation holds the lock: {self.path}{detail}",
+                            hint="Wait for it to finish, increase --remote-lock-timeout / --lock-timeout, "
+                                 "or remove a stale lock only after checking no process is active.",
+                        )
+                    time.sleep(0.5)
+        except BaseException:
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+            raise
         self._fh.seek(0)
         self._fh.truncate()
-        self._fh.write(f"pid={os.getpid()} time={utc_now()}\n")
+        meta = f"pid={os.getpid()}"
+        if self.operation:
+            meta += f" op={self.operation}"
+        meta += f" time={utc_now()}\n"
+        self._fh.write(meta)
         self._fh.flush()
         return self
 
@@ -313,6 +355,44 @@ class FileLock:
                 fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
             self._fh.close()
             self._fh = None
+
+
+@contextlib.contextmanager
+def operation_locks(
+    config,
+    *,
+    env: Optional[str] = None,
+    operation: str = "",
+    env_timeout: float = 60.0,
+    remote_timeout: Optional[float] = None,
+    use_remote_lock: Optional[bool] = None,
+) -> Iterator[None]:
+    """Acquire locks in a strict global order: remote_lock -> env_lock (deadlock-free)."""
+    serialize = config.serialize_remote_ops if use_remote_lock is None else bool(use_remote_lock)
+    r_timeout = config.remote_lock_timeout if remote_timeout is None else float(remote_timeout)
+    with contextlib.ExitStack() as stack:
+        if serialize:
+            r_label = f"remote '{config.remote_name}:'" if config.remote_name else f"remote '{config.remote_root}'"
+            stack.enter_context(
+                FileLock(
+                    config.remote_lock_path(),
+                    timeout=r_timeout,
+                    label=r_label,
+                    operation=operation,
+                    notify_wait=True,
+                )
+            )
+        if env:
+            stack.enter_context(
+                FileLock(
+                    config.lock_path(env),
+                    timeout=env_timeout,
+                    label=f"environment '{env}'",
+                    operation=operation,
+                    notify_wait=True,
+                )
+            )
+        yield
 
 
 def sanitize_component(value: str, *, max_len: int = 120) -> str:
@@ -437,7 +517,6 @@ def parse_bool(value: str) -> bool:
 def quote_sh(value: str) -> str:
     # shlex.quote without importing it repeatedly
     import shlex
-
     return shlex.quote(value)
 
 

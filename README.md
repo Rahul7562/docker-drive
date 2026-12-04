@@ -46,6 +46,8 @@ The installer is fully automated:
   already present);
 - detects your rclone remote, or offers to run `rclone config` when an
   interactive terminal is available;
+- warns when the remote is still using rclone's shared Google Drive OAuth
+  client_id;
 - writes `config.json` and prints its exact location, the resolved cloud path
   and how to change it;
 - verifies the installation.
@@ -111,6 +113,66 @@ Other useful keys:
 - `compression.program` — `auto`, `gzip` or `pigz`; `compression.level` 1–9.
 - `restore.port_conflict` — `fail` (default) or `auto`.
 - `cleanup.protected_paths` — extra host paths that must never be deleted.
+- `rclone.tpslimit`, `rclone.transfers` and related pacing keys — see
+  [Performance and rate limits](#performance-and-rate-limits).
+
+### Personal rclone OAuth client (the real rate-limit fix)
+
+rclone ships with a **shared default Google Drive OAuth client_id**. Every
+rclone user on that shared client competes for the same project quota, which is
+why pushes and pulls can stall for minutes with
+`403 rateLimitExceeded` / `userRateLimitExceeded`.
+
+A personal OAuth client gives you your own Google Cloud project quota. As of
+December 2026 the default **Standard Tier** limits are:
+
+| Limit | Value |
+|---|---|
+| Per minute, per project | 1,000,000 quota units |
+| Per minute, per user, per project | 325,000 quota units |
+| Upload limit per user | 750 GB/day across My Drive and shared drives |
+| Daily egress per project | 1 TiB (not enforced yet) |
+
+Method costs: read `files.get` = 5 units, list = 100 units, edit/upload =
+50 units, download (`alt=media`) = 200 units.
+
+Create your own client:
+
+1. Open <https://console.cloud.google.com/> and create a project.
+2. **APIs & Services → Library → Google Drive API → Enable**.
+3. **OAuth consent screen**: choose External, add your own Google account as a
+   test user, and fill the required fields. If you leave the app in testing
+   mode, refresh tokens expire periodically; publish it if you want long-lived
+   tokens.
+4. **Credentials → Create credentials → OAuth client ID → Desktop app**.
+   Copy the **client ID** and **client secret**.
+5. Update rclone and re-authenticate:
+
+   ```bash
+   rclone config update googledrive client_id YOUR_CLIENT_ID client_secret YOUR_CLIENT_SECRET
+   rclone config reconnect googledrive:
+   ```
+
+6. Restart any long-running `rclone mount` processes. They cache credentials in
+   memory at startup and keep using the old client until restarted.
+
+Verify:
+
+```bash
+dstatus
+```
+
+The `RCLONE / RATE-LIMIT` section should say:
+
+```text
+OAuth client_id : custom (OK)
+```
+
+If it says `SHARED DEFAULT`, the personal client is not active yet.
+
+The installer and `dpush` also print a warning when a shared client_id is
+detected. The application never edits `rclone.conf` or performs OAuth
+authentication for you.
 
 ### Installer options
 
@@ -306,6 +368,8 @@ dpush env-1:0.0.4 --dry-run
 | `--stop-timeout SECONDS` | Graceful Docker stop timeout (default 30). |
 | `--compression-level 1-9` | Override the configured gzip/pigz level. |
 | `--lock-timeout SECONDS` | How long to wait for the per-environment local lock (default 60). |
+| `--remote-lock-timeout SECONDS` | How long to wait for the per-remote serialization lock (default 1800, from config). |
+| `--no-remote-lock` | Disable remote serialization for this run (may increase rate-limit errors). |
 | `--no-progress` | Disable transfer progress output. |
 | `--help` | Show help. |
 
@@ -417,6 +481,8 @@ dpull env-1:0.0.2 --port 18080:80
 | `--allow-privileged` | Restore privileged mode, dangerous capabilities or weak security options after review. |
 | `--allow-platform-mismatch` | Allow a backup built for another platform (requires binfmt/QEMU). |
 | `--lock-timeout SECONDS` | Local environment lock wait. |
+| `--remote-lock-timeout SECONDS` | Per-remote serialization lock wait (default 1800, from config). |
+| `--no-remote-lock` | Disable remote serialization for this run. |
 | `--no-progress` | Disable transfer progress output. |
 | `--help` | Show help. |
 
@@ -581,6 +647,15 @@ Downloads every artifact and verifies:
 dverify env-1:0.0.1
 dverify env-1:latest
 ```
+
+Options:
+
+| Option | Description |
+|---|---|
+| `--lock-timeout SECONDS` | Local lock wait. |
+| `--remote-lock-timeout SECONDS` | Per-remote serialization lock wait (default 1800, from config). |
+| `--no-remote-lock` | Disable remote serialization for this run. |
+| `--no-progress` | Disable transfer progress output. |
 
 Example:
 
@@ -788,11 +863,27 @@ Example:
     "remote": "gdrive:",
     "root": "Docker-Images",
     "config_path": "~/.config/rclone/rclone.conf",
-    "transfers": 4,
-    "checkers": 8,
+    "transfers": 1,
+    "checkers": 2,
+    "tpslimit": 2,
+    "tpslimit_burst": 2,
+    "drive_chunk_size": "64M",
+    "drive_pacer_min_sleep": "200ms",
+    "drive_pacer_burst": 10,
+    "drive_stop_on_upload_limit": true,
+    "drive_stop_on_download_limit": false,
+    "fast_list": true,
+    "buffer_size": "16M",
+    "low_level_retries": 20,
+    "rclone_retries": 3,
+    "rclone_retries_sleep": "15s",
+    "contimeout_seconds": 60,
+    "timeout_seconds": 600,
     "retries": 3,
-    "retry_delay_seconds": 3,
-    "timeout_seconds": 0,
+    "retry_delay_seconds": 5,
+    "retry_max_delay_seconds": 60,
+    "serialize_remote_ops": true,
+    "remote_lock_timeout_seconds": 1800,
     "extra_flags": []
   },
   "compression": {
@@ -829,8 +920,17 @@ Example:
 | `rclone.root` | directory inside the remote |
 | `rclone.config_path` | rclone config file; leave empty for the default |
 | `rclone.transfers` / `checkers` | server-side copy concurrency |
-| `rclone.retries` | upload attempts for streaming failures |
-| `rclone.extra_flags` | extra flags added to every rclone call |
+| `rclone.tpslimit` / `tpslimit_burst` | cap rclone transactions per second to avoid bursts |
+| `rclone.drive_chunk_size` | Drive upload chunk size (e.g. `64M`, `128M`) |
+| `rclone.drive_pacer_min_sleep` / `drive_pacer_burst` | minimum pacing sleep and burst between Drive calls |
+| `rclone.drive_stop_on_upload_limit` | stop cleanly on the 750 GB/day Drive upload limit |
+| `rclone.fast_list` | use fast recursive listings where possible |
+| `rclone.buffer_size` | in-memory stream buffer size |
+| `rclone.low_level_retries` / `rclone_retries` | rclone's own retry counts and sleep |
+| `rclone.contimeout_seconds` / `timeout_seconds` | connection and operation timeouts |
+| `rclone.retries` / `retry_delay_seconds` / `retry_max_delay_seconds` | application-level stream attempts and backoff bounds |
+| `rclone.serialize_remote_ops` / `remote_lock_timeout_seconds` | serialize operations per remote and lock wait |
+| `rclone.extra_flags` | extra flags added to every rclone call; these take precedence |
 | `compression.program` | `auto`, `gzip` or `pigz` |
 | `compression.level` | 1 (fast) to 9 (smallest) |
 | `compression.threads` | pigz threads; 0 = automatic |
@@ -1018,18 +1118,96 @@ inside the instance directory and not symlinks.
 
 ## Performance and rate limits
 
-- Compression defaults to `pigz -1` when available, falling back to `gzip -1`.
-- No full-sized temporary archive is created; only small metadata files.
-- Docker layer sharing is preserved; base layers are never deleted.
-- Google Drive rate limiting can make operations slow, especially with
-  rclone’s shared OAuth client ID. The server log will recommend creating a
-  personal client ID; doing so is the single biggest speed improvement.
-- Pulling several environments at once multiplies Drive API traffic. Two
-  concurrent pulls are reasonable; three or four may trigger rate-limit
-  backoff. Pulls of the same environment serialize on its local lock.
-- `dpush` uploads the image once and independently downloads the published copy
-  once for verification. Set `verification.verify_staging` to `true` only if
-  you also want an extra staging read-back before publishing.
+### What causes the stalls
+
+Google Drive API quota is per OAuth project and per user. rclone's default
+shared client_id is used by many people at once, so it is the main source of
+`403 rateLimitExceeded`, `userRateLimitExceeded` and multi-minute pacer stalls.
+The fix is a personal OAuth client — see
+[Personal rclone OAuth client](#personal-rclone-oauth-client-the-real-rate-limit-fix).
+
+Code-side protections in this project reduce the pressure and make behavior
+predictable:
+
+- Rate-limit, daily-quota, transient-network, auth and not-found errors are
+  classified separately. Only rate limits, daily quotas and transient errors
+  are retried.
+- Retries use bounded exponential backoff with jitter, honoring `Retry-After`
+  when present.
+- A **per-remote serialization lock** prevents two `docker-drive` processes on
+  this machine from hammering the same remote at once. It is enabled by default
+  and controlled by `rclone.serialize_remote_ops` /
+  `rclone.remote_lock_timeout_seconds`, or per run with
+  `--remote-lock-timeout` / `--no-remote-lock`.
+- Conservative defaults: `transfers=1`, `checkers=2`, `tpslimit=2`,
+  `drive_chunk_size=64M`, `drive_pacer_min_sleep=200ms`,
+  `drive_stop_on_upload_limit=true`, `fast_list=true`.
+- `dpush` stops cleanly on the Drive 750 GB/day upload limit instead of
+  retrying into a wall.
+- `dstatus` shows the effective OAuth client, pacing values, lock state and any
+  background rclone processes sharing the remote.
+
+### Choosing your own pacing values
+
+Edit `~/.local/share/docker-drive/config.json`:
+
+```json
+"rclone": {
+  "transfers": 1,
+  "checkers": 2,
+  "tpslimit": 2,
+  "tpslimit_burst": 2,
+  "drive_chunk_size": "64M",
+  "drive_pacer_min_sleep": "200ms",
+  "drive_pacer_burst": 10,
+  "serialize_remote_ops": true,
+  "remote_lock_timeout_seconds": 1800
+}
+```
+
+If you have a personal OAuth client and want more throughput, raise
+`transfers`/`tpslimit` gradually. Lower them if you see repeated 403/429
+errors. `rclone.extra_flags` can add any rclone option and takes precedence
+over the built-in flags.
+
+The serialization lock is **local to this machine**. It does not coordinate
+multiple servers pushing to the same remote; do not run concurrent pushes for
+the same environment from different servers.
+
+### Google Drive limits to remember
+
+| Limit | Value |
+|---|---|
+| Per minute, per project | 1,000,000 quota units |
+| Per minute, per user, per project | 325,000 quota units |
+| Upload limit per user | 750 GB/day across My Drive and shared drives |
+| Daily egress per project | 1 TiB (not enforced yet) |
+
+Method costs: read 5 units, list 100 units, edit/upload 50 units, download
+200 units. Stay within per-minute quotas and there is no daily request limit.
+
+A running `rclone mount` shares the same OAuth client and quota. If you use
+one, either pause it during large backups or give it its own client/remote.
+`dstatus` lists detected background rclone processes.
+
+### Measured effect
+
+On the server where this was developed, with the personal client active and the
+new pacing defaults:
+
+| Operation | Before | After |
+|---|---|---|
+| `dlist` (six environments) | 45–65s | ~11s |
+| `dstatus` | ~62s | ~14s |
+
+Image push/pull time still depends on image size, network and Drive load. The
+personal client is the biggest improvement; the pacing, backoff and lock reduce
+collisions and wasted retries.
+
+`dpush` still uploads the image once and independently downloads the published
+copy once for full SHA-256 + gzip verification. Set
+`verification.verify_staging` to `true` only if you also want an extra staging
+read-back before publishing.
 
 ---
 
@@ -1095,6 +1273,31 @@ the lock directory:
 
 Do not delete a lock file while its process is active.
 
+### Google Drive rate limits / 403 / 429
+
+Check the diagnostics first:
+
+```bash
+dstatus
+```
+
+Look at the `RCLONE / RATE-LIMIT` section:
+
+- `OAuth client_id : SHARED DEFAULT` means you are on rclone's shared client.
+  Follow [Personal rclone OAuth client](#personal-rclone-oauth-client-the-real-rate-limit-fix).
+- A high number of concurrent rclone processes or an `rclone mount` sharing the
+  remote can keep the quota busy. Pause the mount during large backups.
+- If errors continue, lower `rclone.tpslimit`, `rclone.transfers` and
+  `rclone.checkers`, then retry. Backoff and retries are automatic but quota
+  still has to recover.
+
+### Drive upload limit reached (750 GB/day)
+
+Google Drive imposes a 750 GB/day upload limit per user across My Drive and
+shared drives. `rclone.drive_stop_on_upload_limit=true` makes `dpush` stop
+cleanly instead of retrying. Wait for the daily reset (midnight Pacific Time) or
+reduce how many large images you push that day.
+
 ### Cleanup incomplete
 
 The backup is valid and published. Review the retained/failed resource list in
@@ -1110,6 +1313,10 @@ Unit tests:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+The suite includes `tests/test_rate_limit.py`, which covers shared-vs-custom
+OAuth client detection, error classification, jittered backoff, rclone flag
+construction, per-remote lock serialization and stream retry/cleanup behavior.
 
 Docker helper tests (sparse files, ACL/xattr handling and malicious tar
 extraction):
@@ -1160,8 +1367,13 @@ Standard-library Python only. No third-party Python packages are required.
 
 ## Limitations
 
-- Google Drive has no atomic multi-file publication or cross-server lock. Do
-  not push the same environment/tag from multiple servers simultaneously.
+- Google Drive has no atomic multi-file publication or cross-server lock. The
+  per-remote serialization lock is local to one machine; do not push the same
+  environment/tag from multiple servers simultaneously.
+- A running `rclone mount` uses the same OAuth client and Drive quota as the
+  app. Pause it during large backups or give it a separate client/remote.
+- Google Drive enforces a 750 GB/day upload limit per user; very large or very
+  frequent pushes can hit it even with a personal OAuth client.
 - A full image archive is streamed for each version; Docker incremental layer
   uploads are not assumed.
 - Docker may retain shared base/image layers used by other environments.

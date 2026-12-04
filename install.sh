@@ -417,6 +417,23 @@ PY
     say "  remote      : ${effective_remote:-<not set>}"
     say "  remote root : ${effective_root:-<empty>}"
     say "  cloud path  : ${effective_remote}${effective_root}/<environment>/<version>/"
+    local shared_notice
+    shared_notice="$("$PYTHON_BIN" - "$INSTALL_DIR" "$effective_remote" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from modules import rate_limit
+    profile = rate_limit.inspect_rclone_remote("", sys.argv[2])
+    notice = rate_limit.shared_client_id_notice(profile)
+    if notice:
+        print(notice)
+except Exception:
+    pass
+PY
+)"
+    if [ -n "$shared_notice" ]; then
+        warn "$shared_notice"
+    fi
     say ""
     say "Change cloud storage by editing these keys:"
     say "  \"rclone\": { \"remote\": \"gdrive:\", \"root\": \"Docker-Images\" }"

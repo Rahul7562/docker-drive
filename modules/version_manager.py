@@ -1,22 +1,21 @@
-"""Cloud layout, manifests, version resolution, publishing and verification."""
+"""Immutable version store, manifest/checksum validation and `latest` resolution."""
 
 from __future__ import annotations
 
+import contextlib
 import json
-import os
 import re
 import uuid
 from typing import Any, Optional
 
 from . import util
 
-ENV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+ENV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
-RESERVED_ENVS = {"_staging", "_trash", "_test"}
 
 
 def validate_env(env: str) -> str:
-    if not env or len(env) > 200 or not ENV_RE.match(env) or env in (".", "..") or env.startswith("_"):
+    if not env or not ENV_RE.match(env) or env in (".", "..") or env.startswith("_"):
         raise util.UsageError(
             f"invalid environment name: {env!r}",
             "Use a Docker-compatible container name (letters, digits, '.', '_', '-').",
@@ -62,6 +61,7 @@ class CloudStore:
     def __init__(self, rclone):
         self.rclone = rclone
         self.config = rclone.config
+        self.last_staging_moved: bool = False
 
     # ------------------------------------------------------------------ paths
     def env_dir(self, env: str) -> str:
@@ -77,22 +77,63 @@ class CloudStore:
         return self.config.staging_remote(validate_env(env), validate_tag(tag), run_id)
 
     def new_run_id(self) -> str:
-        return util.utc_now().replace(":", "").replace("-", "").replace("T", "-").replace("Z", "") + "-" + uuid.uuid4().hex[:8]
+        return (
+            util.utc_now().replace(":", "").replace("-", "").replace("T", "-").replace("Z", "")
+            + "-"
+            + uuid.uuid4().hex[:8]
+        )
 
     def artifact_path(self, version_dir: str, rel: str) -> str:
         if not util.is_relative_safe(rel):
             raise util.VerifyError(f"unsafe artifact path: {rel!r}")
         return version_dir.rstrip("/") + "/" + rel
 
+    # ------------------------------------------------------------------ helpers
+    def _download_metadata_batch(
+        self,
+        remote_dir: str,
+        filenames: list[str],
+        *,
+        limit: int = 4 * 1024 * 1024,
+    ) -> Optional[dict[str, bytes]]:
+        batch_fn = getattr(self.rclone, "download_metadata_batch", None)
+        if callable(batch_fn):
+            return batch_fn(remote_dir, filenames, max_file_bytes=limit)
+        return None
+
+    def _list_artifact_sizes(self, remote_dir: str) -> Optional[dict[str, int]]:
+        """List all file sizes under remote_dir in one recursive rclone call.
+
+        Returns None when the listing is empty (e.g., stubbed unit-test doubles)
+        so callers fall back cleanly to per-file stat().
+        """
+        entries = self.rclone.list_json(remote_dir, recursive=True)
+        if not entries:
+            return None
+        sizes: dict[str, int] = {}
+        for item in entries:
+            if item.get("IsDir"):
+                continue
+            rel = str(item.get("Path") or "").replace("\\", "/").lstrip("/")
+            if rel:
+                sizes[rel] = int(item.get("Size") or 0)
+        return sizes or None
+
     # ------------------------------------------------------------------ read
     def read_complete(self, env: str, tag: str) -> Optional[dict[str, Any]]:
         path = self.artifact_path(self.version_dir(env, tag), "complete.json")
+        opt = getattr(self.rclone, "read_json_optional", None)
+        if callable(opt):
+            return opt(path, limit=1024 * 1024)
         if self.rclone.stat(path) is None:
             return None
         return self.rclone.read_json(path, limit=1024 * 1024)
 
     def read_latest(self, env: str) -> Optional[dict[str, Any]]:
         path = self.latest_path(env)
+        opt = getattr(self.rclone, "read_json_optional", None)
+        if callable(opt):
+            return opt(path, limit=1024 * 1024)
         if self.rclone.stat(path) is None:
             return None
         return self.rclone.read_json(path, limit=1024 * 1024)
@@ -121,9 +162,20 @@ class CloudStore:
             return None
         return tag
 
-    def resolve(self, env: str, tag: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
-        """Resolve `latest` and validate the metadata needed before restore."""
+    def resolve_with_bytes(
+        self,
+        env: str,
+        tag: str,
+        *,
+        include_container_config: bool = True,
+    ) -> tuple[str, dict[str, Any], dict[str, Any], bytes, bytes, Optional[bytes]]:
+        """Resolve `latest` and validate metadata in minimal remote round-trips.
+
+        Returns:
+            (resolved_tag, complete, manifest, manifest_bytes, checksums_bytes, container_config_bytes)
+        """
         validate_env(env)
+        latest: Optional[dict[str, Any]] = None
         if tag == "latest":
             latest = self.read_latest(env)
             if not latest:
@@ -131,28 +183,108 @@ class CloudStore:
             resolved = str(latest.get("version") or "")
             if not TAG_RE.match(resolved):
                 raise util.VerifyError(f"latest reference for {env!r} is invalid")
-            complete = self.read_complete(env, resolved)
-            if not complete:
-                raise util.VerifyError(
-                    f"latest reference for {env!r} points to {resolved}, but that version is incomplete"
-                )
-            if complete.get("status") != "complete":
-                raise util.VerifyError(f"latest version {env}:{resolved} is not marked complete")
-            if latest.get("manifest_sha256") != complete.get("manifest_sha256"):
-                raise util.VerifyError(f"latest reference for {env!r} does not match its completion marker")
             tag = resolved
         else:
             validate_tag(tag, allow_latest=True)
-            complete = self.read_complete(env, tag)
-            if not complete:
+
+        version_dir = self.version_dir(env, tag)
+        want = ["complete.json", "manifest.json", "checksums.sha256"]
+        if include_container_config:
+            want.append("container-config.json")
+        batch = self._download_metadata_batch(version_dir, want, limit=4 * 1024 * 1024)
+
+        if batch is not None:
+            complete_raw = batch.get("complete.json")
+            if complete_raw is None:
+                if latest is not None:
+                    raise util.VerifyError(
+                        f"latest reference for {env!r} points to {tag}, but that version is incomplete"
+                    )
                 raise util.VerifyError(
                     f"backup version not found or incomplete: {env}:{tag}",
                     "Use dlist to see published versions.",
                 )
-        manifest, checksums, checksums_sha = self._validate_metadata(env, tag, complete)
-        return tag, complete, manifest
+            try:
+                complete = json.loads(complete_raw)
+            except json.JSONDecodeError as exc:
+                raise util.VerifyError(f"remote JSON is invalid: {version_dir}/complete.json") from exc
+            if latest is not None:
+                if complete.get("status") != "complete":
+                    raise util.VerifyError(f"latest version {env}:{tag} is not marked complete")
+                if latest.get("manifest_sha256") != complete.get("manifest_sha256"):
+                    raise util.VerifyError(f"latest reference for {env!r} does not match its completion marker")
+
+            manifest_bytes = batch.get("manifest.json")
+            if manifest_bytes is None:
+                raise util.VerifyError(f"manifest.json missing for {env}:{tag}")
+            checksums_bytes = batch.get("checksums.sha256")
+            if checksums_bytes is None:
+                raise util.VerifyError(f"checksums.sha256 missing for {env}:{tag}")
+            cfg_bytes = batch.get("container-config.json")
+        else:
+            complete = self.read_complete(env, tag)
+            if not complete:
+                if latest is not None:
+                    raise util.VerifyError(
+                        f"latest reference for {env!r} points to {tag}, but that version is incomplete"
+                    )
+                raise util.VerifyError(
+                    f"backup version not found or incomplete: {env}:{tag}",
+                    "Use dlist to see published versions.",
+                )
+            if latest is not None:
+                if complete.get("status") != "complete":
+                    raise util.VerifyError(f"latest version {env}:{tag} is not marked complete")
+                if latest.get("manifest_sha256") != complete.get("manifest_sha256"):
+                    raise util.VerifyError(f"latest reference for {env!r} does not match its completion marker")
+            manifest_bytes = self.rclone.read_bytes(
+                self.artifact_path(version_dir, "manifest.json"),
+                limit=4 * 1024 * 1024,
+            )
+            checksums_bytes = self.rclone.read_bytes(
+                self.artifact_path(version_dir, "checksums.sha256"),
+                limit=4 * 1024 * 1024,
+            )
+            cfg_bytes = None
+
+        manifest, _checksums, _checksums_sha = self._validate_metadata_bytes(
+            env, tag, complete, manifest_bytes, checksums_bytes
+        )
+        return tag, complete, manifest, manifest_bytes, checksums_bytes, cfg_bytes
+
+    def resolve(self, env: str, tag: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        """Resolve `latest` and validate the metadata needed before restore."""
+        resolved, complete, manifest, _mbytes, _cbytes, _cfg = self.resolve_with_bytes(
+            env, tag, include_container_config=False
+        )
+        return resolved, complete, manifest
 
     def validate_metadata(self, env: str, tag: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, str], str]:
+        version_dir = self.version_dir(env, tag)
+        batch = self._download_metadata_batch(
+            version_dir,
+            ["complete.json", "manifest.json", "checksums.sha256"],
+            limit=4 * 1024 * 1024,
+        )
+        if batch is not None:
+            complete_raw = batch.get("complete.json")
+            if complete_raw is None:
+                raise util.VerifyError(f"completion marker missing: {env}:{tag}")
+            try:
+                complete = json.loads(complete_raw)
+            except json.JSONDecodeError as exc:
+                raise util.VerifyError(f"remote JSON is invalid: {version_dir}/complete.json") from exc
+            manifest_bytes = batch.get("manifest.json")
+            if manifest_bytes is None:
+                raise util.VerifyError(f"manifest.json missing: {env}:{tag}")
+            checksums_bytes = batch.get("checksums.sha256")
+            if checksums_bytes is None:
+                raise util.VerifyError(f"checksums.sha256 missing: {env}:{tag}")
+            manifest, checksums, checksums_sha = self._validate_metadata_bytes(
+                env, tag, complete, manifest_bytes, checksums_bytes
+            )
+            return complete, manifest, checksums, checksums_sha
+
         complete = self.read_complete(env, tag)
         if not complete:
             raise util.VerifyError(f"completion marker missing: {env}:{tag}")
@@ -160,6 +292,20 @@ class CloudStore:
         return complete, manifest, checksums, checksums_sha
 
     def _validate_metadata(self, env: str, tag: str, complete: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str], str]:
+        manifest_path = self.artifact_path(self.version_dir(env, tag), "manifest.json")
+        manifest_bytes = self.rclone.read_bytes(manifest_path, limit=4 * 1024 * 1024)
+        checksums_path = self.artifact_path(self.version_dir(env, tag), "checksums.sha256")
+        checksums_bytes = self.rclone.read_bytes(checksums_path, limit=4 * 1024 * 1024)
+        return self._validate_metadata_bytes(env, tag, complete, manifest_bytes, checksums_bytes)
+
+    def _validate_metadata_bytes(
+        self,
+        env: str,
+        tag: str,
+        complete: dict[str, Any],
+        manifest_bytes: bytes,
+        checksums_bytes: bytes,
+    ) -> tuple[dict[str, Any], dict[str, str], str]:
         if complete.get("schema_version") != util.SCHEMA_VERSION:
             raise util.VerifyError(f"unsupported completion-marker schema in {env}:{tag}")
         if complete.get("status") != "complete":
@@ -167,8 +313,6 @@ class CloudStore:
         if complete.get("environment") != env or complete.get("version") != tag:
             raise util.VerifyError(f"completion marker identity mismatch for {env}:{tag}")
 
-        manifest_path = self.artifact_path(self.version_dir(env, tag), "manifest.json")
-        manifest_bytes = self.rclone.read_bytes(manifest_path, limit=4 * 1024 * 1024)
         manifest_sha = util.sha256_bytes(manifest_bytes)
         if manifest_sha != complete.get("manifest_sha256"):
             raise util.VerifyError(f"manifest SHA-256 mismatch for {env}:{tag}")
@@ -185,7 +329,12 @@ class CloudStore:
         if manifest.get("backup_status") != "complete":
             raise util.VerifyError(f"manifest is not marked complete for {env}:{tag}")
 
-        checksums_sha, checksums = self.read_checksums(env, tag)
+        try:
+            checksums_text = checksums_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise util.VerifyError(f"checksums file is not valid UTF-8 for {env}:{tag}") from exc
+        checksums_sha = util.sha256_bytes(checksums_bytes)
+        checksums = parse_checksums(checksums_text)
         if checksums_sha != complete.get("checksums_sha256"):
             raise util.VerifyError(f"checksums file SHA-256 mismatch for {env}:{tag}")
 
@@ -206,9 +355,20 @@ class CloudStore:
         return manifest, checksums, checksums_sha
 
     # ------------------------------------------------------------------ verify
-    def verify(self, env: str, tag: str, *, deep: bool = True, progress: bool = True,
-               check_latest: bool = False) -> list[dict[str, Any]]:
-        complete, manifest, checksums, checksums_sha = self.validate_metadata(env, tag)
+    def verify(
+        self,
+        env: str,
+        tag: str,
+        *,
+        deep: bool = True,
+        progress: bool = True,
+        check_latest: bool = False,
+        prevalidated: Optional[tuple[dict[str, Any], dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
+        if prevalidated is not None:
+            complete, manifest = prevalidated
+        else:
+            complete, manifest, _checksums, _checksums_sha = self.validate_metadata(env, tag)
         results: list[dict[str, Any]] = []
         if check_latest:
             latest = self.read_latest(env)
@@ -221,12 +381,18 @@ class CloudStore:
                 "detail": "" if latest and latest.get("version") == tag else "not the latest reference",
             })
         version_dir = self.version_dir(env, tag)
+        size_index = self._list_artifact_sizes(version_dir)
         for rel, meta in sorted(manifest_artifacts(manifest).items()):
             remote = self.artifact_path(version_dir, rel)
-            stat = self.rclone.stat(remote)
-            if stat is None:
-                raise util.VerifyError(f"missing artifact: {rel} in {env}:{tag}")
-            size = int(stat.get("Size") or 0)
+            if size_index is not None:
+                if rel not in size_index:
+                    raise util.VerifyError(f"missing artifact: {rel} in {env}:{tag}")
+                size = size_index[rel]
+            else:
+                stat = self.rclone.stat(remote)
+                if stat is None:
+                    raise util.VerifyError(f"missing artifact: {rel} in {env}:{tag}")
+                size = int(stat.get("Size") or 0)
             if size != int(meta["size"]):
                 raise util.VerifyError(
                     f"size mismatch for {rel} in {env}:{tag}: manifest={meta['size']} remote={size}"
@@ -307,16 +473,31 @@ class CloudStore:
             if len(parts) >= 3 and not parts[0].startswith("_") and ENV_RE.match(parts[0]):
                 if TAG_RE.match(parts[1]):
                     envs.setdefault(parts[0], set()).add(parts[1])
+        latest_map: Optional[dict[str, dict[str, Any]]] = None
+        envs_with_latest = [
+            env for env in envs if f"{env}/latest.json" in tree
+        ]
+        batch_latest_fn = getattr(self.rclone, "download_latest_batch", None)
+        if envs_with_latest and callable(batch_latest_fn):
+            try:
+                latest_map = batch_latest_fn(self.config.remote_root)
+            except Exception:
+                latest_map = None
+
         result = []
         for env, tags in sorted(envs.items()):
             complete_tags = [t for t in tags if f"{env}/{t}/complete.json" in tree]
             if not complete_tags:
                 continue
             latest = None
-            try:
-                latest = self.read_latest(env)
-            except Exception:
-                latest = None
+            if f"{env}/latest.json" in tree:
+                if latest_map is not None:
+                    latest = latest_map.get(env)
+                else:
+                    try:
+                        latest = self.read_latest(env)
+                    except Exception:
+                        latest = None
             latest_tag = self._latest_from_tree(tree, env, latest)
             published = []
             for tag in complete_tags:
@@ -336,10 +517,11 @@ class CloudStore:
         validate_env(env)
         tree = self._tree(self.env_dir(env))
         latest = None
-        try:
-            latest = self.read_latest(env)
-        except Exception:
-            latest = None
+        if "latest.json" in tree:
+            try:
+                latest = self.read_latest(env)
+            except Exception:
+                latest = None
         latest_tag = None
         if latest:
             candidate = str(latest.get("version") or "")
@@ -408,8 +590,6 @@ class CloudStore:
                     "tag": tag, "status": "INCOMPLETE", "size": size,
                     "published_at": "", "manifest_sha256": "", "artifact_count": 0,
                 })
-        out.sort(key=lambda x: (x["status"] != "LATEST", x["published_at"], x["tag"]), reverse=False)
-        # Show published versions oldest -> newest, but keep latest conspicuous.
         published = [v for v in out if v["status"] in ("VERIFIED", "LATEST")]
         published.sort(key=lambda x: (x["published_at"], x["tag"]))
         incomplete = [v for v in out if v["status"] == "INCOMPLETE"]
@@ -436,27 +616,57 @@ class CloudStore:
             raise util.ConflictError(f"refusing to purge a complete published version: {env}:{tag}")
         self.rclone.purge(self.version_dir(env, tag))
 
-    def verify_staged(self, staging: str, manifest: dict[str, Any], manifest_bytes: bytes,
-                      checksums_bytes: bytes, *, progress: bool = True,
-                      deep: bool = True) -> list[dict[str, Any]]:
+    def verify_staged(
+        self,
+        staging: str,
+        manifest: dict[str, Any],
+        manifest_bytes: bytes,
+        checksums_bytes: bytes,
+        *,
+        progress: bool = True,
+        deep: bool = True,
+    ) -> list[dict[str, Any]]:
         """Verify every uploaded component in the staging directory."""
-        remote_manifest = self.rclone.read_bytes(staging.rstrip("/") + "/manifest.json", limit=4 * 1024 * 1024)
+        batch = self._download_metadata_batch(
+            staging,
+            ["manifest.json", "checksums.sha256"],
+            limit=4 * 1024 * 1024,
+        )
+        if batch is not None:
+            remote_manifest = batch.get("manifest.json")
+            remote_checksums = batch.get("checksums.sha256")
+            if remote_manifest is None:
+                raise util.VerifyError("staged manifest.json is missing")
+            if remote_checksums is None:
+                raise util.VerifyError("staged checksums.sha256 is missing")
+        else:
+            remote_manifest = self.rclone.read_bytes(staging.rstrip("/") + "/manifest.json", limit=4 * 1024 * 1024)
+            remote_checksums = self.rclone.read_bytes(staging.rstrip("/") + "/checksums.sha256", limit=4 * 1024 * 1024)
+
         if remote_manifest != manifest_bytes:
             raise util.VerifyError("staged manifest bytes do not match the locally generated manifest")
-        remote_checksums = self.rclone.read_bytes(staging.rstrip("/") + "/checksums.sha256", limit=4 * 1024 * 1024)
         if remote_checksums != checksums_bytes:
             raise util.VerifyError("staged checksums file does not match the locally generated checksums")
+
         expected = parse_checksums(checksums_bytes.decode("utf-8"))
         artifacts = manifest_artifacts(manifest)
         if set(expected) != set(artifacts):
             raise util.VerifyError("staged checksums do not match manifest artifact list")
+
+        size_index = self._list_artifact_sizes(staging)
         results = []
         for rel, meta in sorted(artifacts.items()):
             remote = staging.rstrip("/") + "/" + rel
-            stat = self.rclone.stat(remote)
-            if stat is None:
-                raise util.VerifyError(f"staged artifact missing: {rel}")
-            if int(stat.get("Size") or 0) != int(meta["size"]):
+            if size_index is not None:
+                if rel not in size_index:
+                    raise util.VerifyError(f"staged artifact missing: {rel}")
+                remote_size = size_index[rel]
+            else:
+                stat = self.rclone.stat(remote)
+                if stat is None:
+                    raise util.VerifyError(f"staged artifact missing: {rel}")
+                remote_size = int(stat.get("Size") or 0)
+            if remote_size != int(meta["size"]):
                 raise util.VerifyError(f"staged artifact size mismatch: {rel}")
             if not deep:
                 results.append({"path": rel, "status": "OK", "size": int(meta["size"]), "sha256": meta["sha256"]})
@@ -472,30 +682,70 @@ class CloudStore:
             results.append({"path": rel, "status": "OK", "size": actual_size, "sha256": actual_sha})
         return results
 
-    def copy_and_verify(self, staging: str, env: str, tag: str, manifest: dict[str, Any],
-                        progress: bool = True, *, manifest_bytes: bytes | None = None,
-                        checksums_bytes: bytes | None = None) -> list[dict[str, Any]]:
+    def copy_and_verify(
+        self,
+        staging: str,
+        env: str,
+        tag: str,
+        manifest: dict[str, Any],
+        progress: bool = True,
+        *,
+        manifest_bytes: bytes | None = None,
+        checksums_bytes: bytes | None = None,
+    ) -> list[dict[str, Any]]:
+        self.last_staging_moved = False
         final = self.version_dir(env, tag)
         if self.rclone.stat(final) is not None:
             raise util.ConflictError(f"version directory appeared concurrently: {env}:{tag}")
-        self.rclone.copy_tree(staging, final)
-        # Verify the metadata copies too; the completion marker references these
-        # exact bytes.
+
+        move_fn = getattr(self.rclone, "move_dir", None)
+        if callable(move_fn):
+            self.last_staging_moved = bool(move_fn(staging, final))
+        else:
+            self.rclone.copy_tree(staging, final)
+            self.last_staging_moved = False
+
+        # Verify the published metadata too; the completion marker references these exact bytes.
+        want_meta = []
         if manifest_bytes is not None:
-            if self.rclone.read_bytes(final + "/manifest.json", limit=4 * 1024 * 1024) != manifest_bytes:
-                raise util.VerifyError("manifest.json changed or corrupted during publish copy")
+            want_meta.append("manifest.json")
         if checksums_bytes is not None:
-            if self.rclone.read_bytes(final + "/checksums.sha256", limit=4 * 1024 * 1024) != checksums_bytes:
-                raise util.VerifyError("checksums.sha256 changed or corrupted during publish copy")
-        # Independently verify every copied artifact before writing the marker.
+            want_meta.append("checksums.sha256")
+        if want_meta:
+            batch = self._download_metadata_batch(final, want_meta, limit=4 * 1024 * 1024)
+            if manifest_bytes is not None:
+                actual_manifest = (
+                    batch.get("manifest.json")
+                    if batch is not None
+                    else self.rclone.read_bytes(final + "/manifest.json", limit=4 * 1024 * 1024)
+                )
+                if actual_manifest != manifest_bytes:
+                    raise util.VerifyError("manifest.json changed or corrupted during publish")
+            if checksums_bytes is not None:
+                actual_checksums = (
+                    batch.get("checksums.sha256")
+                    if batch is not None
+                    else self.rclone.read_bytes(final + "/checksums.sha256", limit=4 * 1024 * 1024)
+                )
+                if actual_checksums != checksums_bytes:
+                    raise util.VerifyError("checksums.sha256 changed or corrupted during publish")
+
+        # Independently verify every published artifact (full SHA-256 + gzip) before writing complete.json.
+        size_index = self._list_artifact_sizes(final)
         results = []
         for rel, meta in sorted(manifest_artifacts(manifest).items()):
             remote = self.artifact_path(final, rel)
-            stat = self.rclone.stat(remote)
-            if stat is None:
-                raise util.VerifyError(f"artifact missing after publish copy: {rel}")
-            if int(stat.get("Size") or 0) != int(meta["size"]):
-                raise util.VerifyError(f"artifact size mismatch after publish copy: {rel}")
+            if size_index is not None:
+                if rel not in size_index:
+                    raise util.VerifyError(f"artifact missing after publish: {rel}")
+                remote_size = size_index[rel]
+            else:
+                stat = self.rclone.stat(remote)
+                if stat is None:
+                    raise util.VerifyError(f"artifact missing after publish: {rel}")
+                remote_size = int(stat.get("Size") or 0)
+            if remote_size != int(meta["size"]):
+                raise util.VerifyError(f"artifact size mismatch after publish: {rel}")
             actual_size, actual_sha = self.rclone.hash_remote(
                 remote,
                 verify_gzip=bool(self.config.verification.get("verify_gzip", True)) and rel.endswith(".gz"),
@@ -503,7 +753,7 @@ class CloudStore:
                 label="verify " + rel,
             )
             if actual_size != int(meta["size"]) or actual_sha != meta["sha256"]:
-                raise util.VerifyError(f"artifact verification failed after publish copy: {rel}")
+                raise util.VerifyError(f"artifact verification failed after publish: {rel}")
             results.append({"path": rel, "status": "OK", "size": actual_size, "sha256": actual_sha})
         return results
 
@@ -538,11 +788,14 @@ class CloudStore:
         remote = self.latest_path(env)
         tmp_remote = self.config.rclone_path(env, f".latest.json.tmp-{uuid.uuid4().hex[:10]}")
         self.rclone.write_bytes(tmp_remote, data)
+        moved = False
         try:
             self.rclone.move_file(tmp_remote, remote)
+            moved = True
         finally:
-            with __import__("contextlib").suppress(Exception):
-                self.rclone.delete_file(tmp_remote)
+            if not moved:
+                with contextlib.suppress(Exception):
+                    self.rclone.delete_file(tmp_remote)
         readback = self.rclone.read_json(remote, limit=1024 * 1024)
         if readback.get("version") != tag or readback.get("manifest_sha256") != complete.get("manifest_sha256"):
             raise util.VerifyError(f"latest reference read-back mismatch for {env}:{tag}")

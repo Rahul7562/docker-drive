@@ -65,6 +65,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--compression-level", type=int, choices=range(1, 10), metavar="1-9",
                    help="override configured compression level")
     p.add_argument("--lock-timeout", type=float, default=60, metavar="SECONDS")
+    p.add_argument("--remote-lock-timeout", type=float, default=None, metavar="SECONDS",
+                   help="max seconds to wait for another docker-drive remote operation (default from config.json)")
+    p.add_argument("--no-remote-lock", action="store_true",
+                   help="disable remote-wide serialization lock (may increase Google Drive rate-limit errors)")
     p.add_argument("--no-progress", action="store_true", help="disable transfer progress display")
     p.set_defaults(func=run_push)
 
@@ -83,6 +87,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-platform-mismatch", action="store_true",
                    help="allow restoring a backup built for another platform (requires binfmt/QEMU)")
     p.add_argument("--lock-timeout", type=float, default=60, metavar="SECONDS")
+    p.add_argument("--remote-lock-timeout", type=float, default=None, metavar="SECONDS",
+                   help="max seconds to wait for another docker-drive remote operation (default from config.json)")
+    p.add_argument("--no-remote-lock", action="store_true",
+                   help="disable remote-wide serialization lock (may increase Google Drive rate-limit errors)")
     p.add_argument("--no-progress", action="store_true", help="disable transfer progress display")
     p.set_defaults(func=run_pull)
 
@@ -96,6 +104,12 @@ def _parser() -> argparse.ArgumentParser:
                        description="Verify the completion marker, manifest, checksums and every remote artifact using SHA-256 and gzip integrity.",
                        epilog=EPILOG_COMMON, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("target", metavar="<container>:<tag>", help="environment and version (or latest)")
+    p.add_argument("--lock-timeout", type=float, default=60, metavar="SECONDS")
+    p.add_argument("--remote-lock-timeout", type=float, default=None, metavar="SECONDS",
+                   help="max seconds to wait for another docker-drive remote operation (default from config.json)")
+    p.add_argument("--no-remote-lock", action="store_true",
+                   help="disable remote-wide serialization lock (may increase Google Drive rate-limit errors)")
+    p.add_argument("--no-progress", action="store_true", help="disable transfer progress display")
     p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser("dstatus", help="show local and cloud status",

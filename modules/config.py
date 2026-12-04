@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import shutil
 from typing import Any
 
-from . import util
+from . import rate_limit, util
 
 DEFAULTS: dict[str, Any] = {
     "schema": util.SCHEMA_VERSION,
@@ -15,11 +16,27 @@ DEFAULTS: dict[str, Any] = {
         "remote": "gdrive:",
         "root": "Docker-Images",
         "config_path": "~/.config/rclone/rclone.conf",
-        "transfers": 4,
-        "checkers": 8,
+        "transfers": 1,
+        "checkers": 2,
+        "tpslimit": 2,
+        "tpslimit_burst": 2,
+        "drive_chunk_size": "64M",
+        "drive_pacer_min_sleep": "200ms",
+        "drive_pacer_burst": 10,
+        "drive_stop_on_upload_limit": True,
+        "drive_stop_on_download_limit": False,
+        "fast_list": True,
+        "buffer_size": "16M",
+        "low_level_retries": 20,
+        "rclone_retries": 3,
+        "rclone_retries_sleep": "15s",
+        "contimeout_seconds": 60,
+        "timeout_seconds": 600,
         "retries": 3,
-        "retry_delay_seconds": 3,
-        "timeout_seconds": 0,
+        "retry_delay_seconds": 5,
+        "retry_max_delay_seconds": 60,
+        "serialize_remote_ops": True,
+        "remote_lock_timeout_seconds": 1800,
         "extra_flags": [],
     },
     "compression": {
@@ -69,7 +86,6 @@ class Config:
         self.raw = raw
         self._remote_override = remote_override
         self._rclone_override = rclone_override
-
         self.tmp_dir = os.path.join(self.data_home, "tmp")
         self.lock_dir = os.path.join(self.data_home, "locks")
         self.instance_dir = os.path.join(self.data_home, "instances")
@@ -100,6 +116,7 @@ class Config:
 
         cfg_path = os.path.expanduser(str(self.rclone.get("config_path") or "")).strip()
         self.rclone_config = cfg_path if cfg_path and os.path.exists(cfg_path) else None
+        self.remote_profile = rate_limit.inspect_rclone_remote(self.rclone_config, self.remote_root)
 
         program = str(self.compression.get("program") or "auto").lower()
         if program == "auto":
@@ -126,6 +143,18 @@ class Config:
     def remote(self) -> str:
         return self.remote_root
 
+    @property
+    def remote_name(self) -> str:
+        return self.remote_profile.remote_name
+
+    @property
+    def serialize_remote_ops(self) -> bool:
+        return bool(self.rclone.get("serialize_remote_ops", True))
+
+    @property
+    def remote_lock_timeout(self) -> float:
+        return float(self.rclone.get("remote_lock_timeout_seconds", 1800) or 1800)
+
     def rclone_path(self, *parts: str) -> str:
         for p in parts:
             if not p or p in (".", "..") or "/" in p or "\x00" in p or "\n" in p:
@@ -144,6 +173,13 @@ class Config:
 
     def lock_path(self, env: str) -> str:
         return os.path.join(self.lock_dir, f"env-{util.sanitize_component(env)}.lock")
+
+    def remote_lock_path(self) -> str:
+        """Per-remote serialization lock so concurrent pushes/pulls do not collide on Drive quota."""
+        key = self.remote_name or self.remote_root
+        slug = util.sanitize_component(key, max_len=48)
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+        return os.path.join(self.lock_dir, f"remote-{slug}-{digest}.lock")
 
     def instance_meta_path(self, instance: str) -> str:
         return os.path.join(self.instance_dir, util.sanitize_component(instance) + ".json")

@@ -240,8 +240,18 @@ def run_push(args, config) -> int:
     cleanup_done = False
     local_manifest_bytes = b""
     local_checksums_bytes = b""
+    dry_run = bool(getattr(args, "dry_run", False))
+    staging_created = False
+    staging_purged = False
 
-    with util.FileLock(config.lock_path(env), timeout=float(getattr(args, "lock_timeout", 60))):
+    with util.operation_locks(
+        config,
+        env=env,
+        operation=f"dpush {env}:{tag}",
+        env_timeout=float(getattr(args, "lock_timeout", 60)),
+        remote_timeout=getattr(args, "remote_lock_timeout", None),
+        use_remote_lock=(not dry_run) and (not bool(getattr(args, "no_remote_lock", False))),
+    ):
         run_tmp = os.path.join(config.tmp_dir, run_id)
         os.makedirs(run_tmp, mode=0o700, exist_ok=True)
         try:
@@ -269,8 +279,8 @@ def run_push(args, config) -> int:
             util.print_step(2, 8, "Validating Docker, Google Drive and version")
             source_image_info = docker.inspect_image(source.get("Image") or (source.get("Config") or {}).get("Image") or "")
             platform = f"{source_image_info.get('Os')}/{source_image_info.get('Architecture')}"
-            if getattr(args, "dry_run", False):
-                cloud_copy = None
+            rclone.warn_shared_client_id()
+            if dry_run:
                 cloud_ok = rclone.stat(config.remote_root) is not None
                 if not cloud_ok:
                     raise util.AppError(f"remote directory does not exist: {config.remote_root}")
@@ -286,10 +296,6 @@ def run_push(args, config) -> int:
                     cloud.purge_incomplete(env, tag)
                 else:
                     cloud.check_publish_conflict(env, tag)
-                rclone.mkdir(staging_remote)
-                for sub in ("volumes", "binds"):
-                    if any(p.archive_rel.startswith(sub + "/") for p in plans):
-                        rclone.mkdir(staging_remote + "/" + sub)
             docker.ensure_helper_image()
             free_tmp = util.disk_usage(config.tmp_dir).free
             if free_tmp < 200 * 1024 * 1024:
@@ -334,6 +340,7 @@ def run_push(args, config) -> int:
 
             # [4/8]
             util.print_step(4, 8, "Streaming image to Google Drive")
+            staging_created = True
             image_rel = "image.tar.gz"
             image_remote = staging_remote + "/" + image_rel
             image_result = stream.upload_stream(
@@ -388,11 +395,12 @@ def run_push(args, config) -> int:
                     "os": committed_info.get("Os"),
                 },
             )
-            cfg_path = os.path.join(run_tmp, "container-config.json")
+            meta_dir = os.path.join(run_tmp, "meta")
+            os.makedirs(meta_dir, mode=0o700, exist_ok=True)
+            cfg_path = os.path.join(meta_dir, "container-config.json")
             util.atomic_write_json(cfg_path, cfg_obj, mode=0o600)
             cfg_sha = util.sha256_file(cfg_path)
             cfg_size = util.file_size(cfg_path)
-            rclone.upload_file(cfg_path, staging_remote + "/container-config.json")
             artifacts.append({"path": "container-config.json", "sha256": cfg_sha, "size": cfg_size, "kind": "config"})
 
             # Manifest (small local metadata file only).
@@ -460,12 +468,11 @@ def run_push(args, config) -> int:
                 + len(local_manifest_bytes) + len(local_checksums_bytes) + 2048
             )
             local_manifest_bytes = util.json_bytes(manifest)
-            manifest_path = os.path.join(run_tmp, "manifest.json")
-            checksums_path = os.path.join(run_tmp, "checksums.sha256")
+            manifest_path = os.path.join(meta_dir, "manifest.json")
+            checksums_path = os.path.join(meta_dir, "checksums.sha256")
             util.atomic_write_bytes(manifest_path, local_manifest_bytes, mode=0o600)
             util.atomic_write_bytes(checksums_path, local_checksums_bytes, mode=0o600)
-            rclone.upload_file(manifest_path, staging_remote + "/manifest.json")
-            rclone.upload_file(checksums_path, staging_remote + "/checksums.sha256")
+            rclone.upload_files_batch(meta_dir, staging_remote)
 
             # [6/8]
             util.print_step(6, 8, "Verifying backup integrity")
@@ -562,9 +569,11 @@ def run_push(args, config) -> int:
         except BaseException as exc:
             # Never delete source data on failure. Remove only staging/temp and the
             # derived committed image; restore the source to its prior running state.
-            if not published and not getattr(args, "dry_run", False):
-                with __import__("contextlib").suppress(Exception):
-                    rclone.purge(staging_remote)
+            if not published and not dry_run:
+                if staging_created and not cloud.last_staging_moved and not staging_purged:
+                    staging_purged = True
+                    with __import__("contextlib").suppress(Exception):
+                        rclone.purge(staging_remote)
                 if committed_id and not cleanup_done:
                     with __import__("contextlib").suppress(Exception):
                         if not docker.image_users(committed_id):
@@ -579,5 +588,7 @@ def run_push(args, config) -> int:
             raise
         finally:
             shutil.rmtree(run_tmp, ignore_errors=True)
-            with __import__("contextlib").suppress(Exception):
-                rclone.purge(staging_remote)
+            if staging_created and not dry_run and not cloud.last_staging_moved and not staging_purged:
+                staging_purged = True
+                with __import__("contextlib").suppress(Exception):
+                    rclone.purge(staging_remote)

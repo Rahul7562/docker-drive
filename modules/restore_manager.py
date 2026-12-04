@@ -504,18 +504,29 @@ def run_pull(args, config) -> int:
     image_id: Optional[str] = None
     success = False
 
-    with util.FileLock(config.lock_path(env), timeout=float(getattr(args, "lock_timeout", 60))):
+    dry_run = bool(getattr(args, "dry_run", False))
+    with util.operation_locks(
+        config,
+        env=env,
+        operation=f"dpull {env}:{requested}",
+        env_timeout=float(getattr(args, "lock_timeout", 60)),
+        remote_timeout=getattr(args, "remote_lock_timeout", None),
+        use_remote_lock=(not dry_run) and (not bool(getattr(args, "no_remote_lock", False))),
+    ):
         try:
             util.print_step(1, 7, "Resolving and validating backup")
             docker.daemon_ok()
-            rclone.check(create_root=False)
-            resolved, complete, manifest = cloud.resolve(env, requested)
+            if not util.which(config.rclone_bin):
+                raise util.AppError(
+                    f"rclone executable not found: {config.rclone_bin}",
+                    hint="Install rclone or set DOCKER_DRIVE_RCLONE.",
+                )
+            rclone.warn_shared_client_id()
+            resolved, complete, manifest, manifest_bytes, checksums_bytes, cfg_bytes = (
+                cloud.resolve_with_bytes(env, requested, include_container_config=True)
+            )
             version_dir = cloud.version_dir(env, resolved)
             artifacts = manifest_artifacts(manifest)
-            manifest_bytes = rclone.read_bytes(version_dir + "/manifest.json", limit=4 * 1024 * 1024)
-            manifest_sha = util.sha256_bytes(manifest_bytes)
-            if manifest_sha != complete.get("manifest_sha256"):
-                raise util.VerifyError("manifest changed between metadata validation and download")
             instance = _instance_name(config, env, requested)
             image_ref = str((manifest.get("image") or {}).get("local_ref") or "")
             image_archive = str((manifest.get("image") or {}).get("archive") or "")
@@ -531,9 +542,10 @@ def run_pull(args, config) -> int:
             print(f"  Container   : {instance}")
             print(f"  Image       : {image_ref}")
 
-            # Download and verify container config (small metadata).
+            # Verify container config (already fetched in metadata batch when supported).
             cfg_meta = artifacts[container_cfg_rel]
-            cfg_bytes = rclone.read_bytes(version_dir + "/" + container_cfg_rel, limit=4 * 1024 * 1024)
+            if cfg_bytes is None:
+                cfg_bytes = rclone.read_bytes(version_dir + "/" + container_cfg_rel, limit=4 * 1024 * 1024)
             if len(cfg_bytes) != cfg_meta["size"] or util.sha256_bytes(cfg_bytes) != cfg_meta["sha256"]:
                 raise util.VerifyError("container-config.json failed SHA-256/size verification")
             try:
@@ -724,7 +736,6 @@ def run_pull(args, config) -> int:
                 ("complete.json", util.json_bytes(complete), 0o600),
             ):
                 util.atomic_write_bytes(os.path.join(instance_dir, fname), data, mode=mode)
-            checksums_bytes = rclone.read_bytes(version_dir + "/checksums.sha256", limit=4 * 1024 * 1024)
             util.atomic_write_bytes(os.path.join(instance_dir, "checksums.sha256"), checksums_bytes, mode=0o600)
             volume_map_for_compose = volumes
             compose = _compose_file(instance, manifest, ccfg, host, mappings, volume_map_for_compose, bind_map,
