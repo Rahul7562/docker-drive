@@ -214,7 +214,8 @@ class DockerManager:
         if self.config.docker.get("commit_no_pause", True):
             args.append("--no-pause")
         args.extend([container, image_ref])
-        p = self.run(args, timeout=1800)
+        # Large containers (100GB+ writable layers) can take a long time to commit.
+        p = self.run(args, timeout=6 * 60 * 60)
         image_id = p.stdout.decode().strip().splitlines()[-1].strip()
         if not image_id:
             raise util.AppError("docker commit returned no image id")
