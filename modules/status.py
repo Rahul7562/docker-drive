@@ -183,6 +183,15 @@ def cmd_status(args, config) -> int:
             root = primary.manager.storage_root()
             usage = util.disk_usage(root)
             print(f"  {root:<40} {util.format_bytes(usage.used):>10} used / {util.format_bytes(usage.total):>10}  ({util.format_bytes(usage.free)} free)")
+            if hasattr(primary.manager, "repo_usage_bytes"):
+                ru = primary.manager.repo_usage_bytes()
+                print(
+                    f"  uDocker data   {util.format_bytes(ru['data_total']):>10}  "
+                    f"(containers {util.format_bytes(ru['containers'])}, "
+                    f"layers {util.format_bytes(ru['layers'])}, "
+                    f"repos {util.format_bytes(ru['repos'])}; "
+                    f"tooling {util.format_bytes(ru['tooling'])})"
+                )
         except Exception as exc:
             print(f"  ({primary.name} usage unavailable: {exc})")
     try:

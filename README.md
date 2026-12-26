@@ -5,9 +5,15 @@
 [![license: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Back up containers into versioned, runtime-independent images, stream them and
-their persistent data to Google Drive with [rclone](https://rclone.org/), verify
-every artifact, and then safely remove local resources to keep disk usage
-minimal.
+their persistent data to Google Drive — either with [rclone](https://rclone.org/)
+or directly onto a mounted local/FUSE Drive folder — verify every artifact, and
+then safely remove local resources to keep disk usage minimal.
+
+> **Quick start for rootless uDocker + direct Drive / zero-leftover:** see
+> [`docs/QUICKSTART.md`](docs/QUICKSTART.md),
+> [`config.zero-leftover.example.json`](config.zero-leftover.example.json), and
+> the reusable agent skill at
+> [`skills/docker-drive/SKILL.md`](skills/docker-drive/SKILL.md).
 
 Docker-Drive works with **Docker Engine** and **[uDocker](https://github.com/indigo-dc/udocker)**
 (the rootless container tool for restricted environments). The runtime is
@@ -42,7 +48,7 @@ No daemon, database, web server, registry or continuously running service.
 ## One-line install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/udocker-drive/install.sh | bash
 ```
 
 The installer is fully automated:
@@ -128,26 +134,29 @@ Other useful keys:
 |---|---|
 | `--with-deps` | Install missing Docker/rclone/pigz with the system package manager. |
 | `--with-udocker` | Install uDocker (rootless) under `~/.local/share` when no operational runtime is present. |
-| `--remote NAME:` | Use this rclone remote instead of auto-detection. |
+| `--remote SPEC` | Use this rclone remote (e.g. `gdrive:`) or local/FUSE Drive path (e.g. `/path/to/MyDrive` or `file:///path/to/MyDrive`). |
 | `--remote-root PATH` | Remote directory, default `Docker-Images`. |
 | `--configure-rclone` | Run `rclone config` if no remote is configured. |
-| `--no-rclone` | Skip rclone detection, configuration and remote checks. |
+| `--no-rclone` | Skip rclone detection, installation, configuration and remote checks. |
 | `--no-bashrc` | Do not edit the shell rc; print the PATH line instead. |
 | `--bashrc PATH` | Edit a different shell rc file. |
-| `--uninstall` | Remove the commands, PATH block and application directory. |
-| `--purge` | Remove config.json and runtime data during uninstall (a config backup is still saved). |
+| `--uninstall` | Remove commands, PATH block and application files (keeps `config.json` and runtime data). |
+| `--purge` | With `--uninstall`, also remove `config.json` and runtime data. |
 
 Examples:
 
 ```bash
 # Fully automatic, including system packages
-curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --with-deps
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/udocker-drive/install.sh | bash -s -- --with-deps
 
-# Use a specific remote and root
-curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --remote gdrive: --remote-root Docker-Images
+# Use an rclone remote and root
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/udocker-drive/install.sh | bash -s -- --remote gdrive: --remote-root Docker-Images
+
+# Use rootless uDocker + direct mounted Drive path (no rclone)
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/udocker-drive/install.sh | bash -s -- --with-udocker --no-rclone --remote /path/to/MyDrive --remote-root docker-drive
 
 # Skip shell rc editing
-curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --no-bashrc
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/udocker-drive/install.sh | bash -s -- --no-bashrc
 ```
 
 ### Install missing system dependencies automatically
@@ -156,14 +165,15 @@ On a fresh machine you can let the installer install missing tools with
 `apt-get`, `dnf`, `yum`, `pacman`, `zypper` or `apk`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --with-deps --with-udocker
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/udocker-drive/install.sh | bash -s -- --with-deps --with-udocker
 ```
 
-This may ask for `sudo`. It installs Docker, rclone, pigz and the basic archive
-tools when they are missing, and tries to enable the Docker service. uDocker is
-user-local (not a distribution package); the installer detects it and prints
-the official install command when no runtime is operational. Cloud credentials
-are never configured automatically; run `rclone config` yourself.
+This may ask for `sudo`. It installs Docker, pigz and the basic archive tools
+when missing (plus `rclone` unless `--no-rclone` or a local/FUSE `--remote` is
+given), and tries to enable the Docker service. uDocker is user-local (not a
+distribution package); the installer detects it and prints the official install
+command when no runtime is operational. Cloud credentials are never configured
+automatically; run `rclone config` yourself when using the rclone backend.
 
 ### Requirements
 
@@ -171,7 +181,7 @@ are never configured automatically; run `rclone config` yourself.
 |---|---|
 | Linux with Python 3.8+ | application orchestration |
 | Docker Engine **or** uDocker | `dpush` / `dpull` (one operational runtime) |
-| rclone with a configured remote | cloud storage |
+| rclone remote **or** mounted local/FUSE Drive path | backup storage |
 | `tar`, `gzip` (or `pigz`) | streaming archives |
 | GNU tar helper image (`debian:trixie`) | Docker ACL/xattr/sparse preservation |
 | GNU tar on the host | uDocker ACL/xattr/sparse preservation |
@@ -189,7 +199,7 @@ docker pull debian:trixie
 uDocker installation (no root required):
 
 ```bash
-curl -fsSL https://github.com/indigo-dc/udocker/releases/latest/download/udocker-1.3.17.tar.gz \
+curl -fsSL https://github.com/indigo-dc/udocker/releases/download/1.3.17/udocker-1.3.17.tar.gz \
   | tar xz -C "$HOME/.local/share"
 cd "$HOME/.local/share/udocker-1.3.17"
 python3 ./udocker/maincmd.py install          # downloads the rootless tools (proot)
@@ -240,12 +250,14 @@ DDM_SOURCE_DIR=/path/to/docker-drive ./install.sh
 ### Uninstall
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/udocker-drive/install.sh | bash -s -- --uninstall
 ```
 
-The uninstaller removes the command entry points, the PATH block it added to
-`~/.bashrc`, and the application directory, and saves a timestamped backup of
-`config.json` in your home directory. Cloud backups are never touched.
+Without `--purge`, the uninstaller removes the command entry points, the PATH
+block it added to `~/.bashrc`, and the application files while keeping
+`config.json` and runtime data under `~/.local/share/docker-drive`. Pass
+`--uninstall --purge` to remove `config.json` and runtime data too. Cloud
+backups are never touched.
 
 ---
 
@@ -444,13 +456,19 @@ dpush env-1:0.0.4 --dry-run
 | Option | Description |
 |---|---|
 | `--from CONTAINER` | Select the source container explicitly. Required when multiple local instances of the environment exist. |
-| `--keep-local` | Keep the source container, image tag, volumes and bind data. The container is still stopped during the backup and restarted afterward if it was running. |
-| `--dry-run` | Inspect, validate, print the plan and exit without changing anything. |
+| `--keep-local` | Keep the source container, image tag, volumes and bind data. The container is still stopped during the backup (and any `F1`–`F4` execmode temporarily reset to `P1` is restored) and restarted afterward if it was running. |
+| `--purge-source-image` | Also remove unused non-`docker-drive/*` source/base image tags after a verified upload (still retained if referenced by another container). |
+| `--no-purge-source-image` | Keep non-`docker-drive/*` source/base image tags even if `cleanup.remove_source_image` is `true` in config. |
+| `--prune-udocker-layers` | uDocker only: prune orphaned `~/.udocker/layers` blobs and empty `~/.udocker/repos` directories after verified upload. Rejected on Docker. |
+| `--zero-leftover` | Storage-saver cleanup: enables both `--purge-source-image` and (on uDocker) `--prune-udocker-layers`. |
+| `--allow-outside-home` | Allow removing an app-owned restore instance directory located outside `~` (e.g. `/tmp`). Protected system roots and `remote_root` remain blocked. |
+| `--remote SPEC` | Override the configured rclone remote or local/FUSE Drive path for this command. |
+| `--dry-run` | Inspect, validate, print the plan (including cleanup flags, execmode reset, and outside-`~` status) and exit without changing anything. |
 | `--replace-incomplete` | Purge an existing **incomplete** remote version directory. Published versions are never replaced. |
 | `--delete-binds` | Interactively authorize deletion of external bind paths after a successful backup. |
 | `--authorize-bind-delete PATH` | Non-interactive authorization for one external bind path. Repeat for multiple paths. |
 | `--yes` | With `--delete-binds`, authorize all listed paths without prompting. |
-| `--stop-timeout SECONDS` | Graceful Docker stop timeout (default 30). |
+| `--stop-timeout SECONDS` | Graceful stop timeout for Docker or uDocker processes (default 30; `0` allowed). |
 | `--compression-level 1-9` | Override the configured gzip/pigz level. |
 | `--lock-timeout SECONDS` | How long to wait for the per-environment local lock (default 60). |
 | `--no-progress` | Disable transfer progress output. |
@@ -460,7 +478,9 @@ dpush env-1:0.0.4 --dry-run
 
 ### Source selection rules
 
-- `--from` is always used when supplied.
+- `--from` is always used when supplied, and the selected container must either
+  be named `<env>` or carry the environment label matching `<env>` (prevents
+  accidentally pushing container A into environment B's history).
 - Otherwise, exactly one eligible local instance is selected automatically.
 - Zero instances → error.
 - Multiple instances → error listing the explicit `--from` choices.
@@ -567,9 +587,16 @@ dpull env-1:0.0.2 --port 18080:80
 | `--allow-platform-mismatch` | Allow a backup built for another platform (requires binfmt/QEMU). |
 | `--replace-incomplete` | Remove a local restore directory left by an interrupted `dpull` (only when its marker says `install_status: incomplete` and no container owns it). |
 | `--runtime docker\|udocker` | Force the container runtime for this command (default: auto-detect). |
+| `--execmode auto\|P1\|P2\|F1\|F2\|F3\|F4` | uDocker only (rejected on Docker; validated before download including `--dry-run`). `auto` picks `P1` when `ptrace` works and `F1` when blocked; pass `F2`–`F4` explicitly if needed. |
+| `--drop-image` | uDocker only (rejected on Docker): remove the loaded image tag after `ROOT/` is extracted (also prunes orphaned layers when `cleanup.prune_udocker_layers` is `true`). |
+| `--no-drop-image` | uDocker only: keep the loaded image tag even if `udocker.drop_image_after_create` is `true` in config. |
+| `--remote SPEC` | Override the configured rclone remote or local/FUSE Drive path for this command. |
 | `--lock-timeout SECONDS` | Local environment lock wait. |
 | `--no-progress` | Disable transfer progress output. |
 | `--help` | Show help. |
+
+`dlist`, `dverify` and `dstatus` also accept `--remote SPEC` to inspect a
+different rclone remote or local/FUSE Drive path without editing `config.json`.
 
 ### Instance naming
 
@@ -1003,7 +1030,9 @@ Example:
   "udocker": {
     "tar_bin": "tar",
     "tar_flags": [],
-    "stop_timeout_seconds": 30
+    "stop_timeout_seconds": 30,
+    "execmode": "auto",
+    "drop_image_after_create": false
   },
   "restore": {
     "port_conflict": "fail",
@@ -1011,6 +1040,9 @@ Example:
   },
   "cleanup": {
     "delete_binds": false,
+    "remove_source_image": false,
+    "prune_udocker_layers": false,
+    "allow_outside_home": false,
     "protected_paths": []
   },
   "verification": {
@@ -1029,8 +1061,8 @@ Example:
 
 | Key | Meaning |
 |---|---|
-| `rclone.remote` | rclone remote name, e.g. `gdrive:` |
-| `rclone.root` | directory inside the remote |
+| `rclone.remote` | rclone remote name (e.g. `gdrive:`), **or** a mounted local/FUSE Drive path (`/path/to/MyDrive`, `~/...`, or `file:///path/to/MyDrive`) to bypass `rclone` completely |
+| `rclone.root` | directory inside the remote or local/FUSE path (`..` segments are rejected) |
 | `rclone.config_path` | rclone config file; leave empty for the default |
 | `rclone.transfers` / `checkers` | server-side copy concurrency |
 | `rclone.retries` | upload attempts for streaming failures and rclone's own `--retries` |
@@ -1049,8 +1081,13 @@ Example:
 | `docker.stop_timeout_seconds` | graceful Docker stop timeout |
 | `udocker.tar_bin` / `tar_flags` | host GNU tar and extra flags for uDocker archives |
 | `udocker.stop_timeout_seconds` | signal timeout when stopping uDocker processes |
+| `udocker.execmode` | `auto`, `P1`, `P2`, `F1`, `F2`, `F3`, or `F4` (`auto` chooses `P1` when `ptrace` works, else `F1`; never auto-patches ELF binaries) |
+| `udocker.drop_image_after_create` | drop duplicate loaded uDocker image tags after `dpull` extracts `ROOT/` (default `false`; `true` in `config.zero-leftover.example.json`) |
 | `restore.port_conflict` | `fail` or `auto` |
 | `restore.instance_separator` | separator in `env--version` names |
+| `cleanup.remove_source_image` | also remove unused non-`docker-drive/*` base image tags after verified `dpush` (default `false`) |
+| `cleanup.prune_udocker_layers` | prune orphaned uDocker layers and empty repo dirs after `dpush` or `--drop-image` (default `false`) |
+| `cleanup.allow_outside_home` | allow deleting app-owned restore dirs outside `~` (default `false`; protected system roots and `remote_root` remain blocked) |
 | `cleanup.protected_paths` | extra host paths that must never be deleted |
 | `verification.verify_staging` | also deep-read staging before publishing |
 | `verification.verify_image_content` | verify loaded image layer/config content (default true) |
@@ -1059,17 +1096,27 @@ Example:
 
 ### How the remote path is resolved
 
-The effective remote is:
+Two storage backends are supported:
 
-```text
-<rclone.remote><rclone.root>/<environment>/<version>/
-```
-
-For example:
-
-```text
-gdrive:Docker-Images/env-1/0.0.1/
-```
+1. **Direct local/FUSE Drive path backend** (no `rclone` invoked): used whenever
+   `rclone.remote`, `--remote`, or `DOCKER_DRIVE_REMOTE_ROOT` starts with `/`,
+   `~`, or `file://` (including `file://localhost/...` and percent-encoded
+   paths; non-local `file://` hosts and `..` traversal in `rclone.root` are
+   rejected). Local paths do **not** take a trailing `:`.
+   ```json
+   "rclone": {
+     "remote": "/path/to/mounted/MyDrive",
+     "root": "docker-drive"
+   }
+   ```
+   Effective path: `/path/to/mounted/MyDrive/docker-drive/<environment>/<version>/`.
+   Always verify the path is actually mounted (otherwise writes hit local disk).
+2. **`rclone` backend** (optional): used for rclone remote names (e.g.
+   `gdrive:` or `:local:/path`).
+   ```text
+   <rclone.remote><rclone.root>/<environment>/<version>/
+   ```
+   For example: `gdrive:Docker-Images/env-1/0.0.1/`.
 
 If your rclone remote is named differently, or your target directory is nested,
 edit `config.json`:
@@ -1081,7 +1128,9 @@ edit `config.json`:
 }
 ```
 
-The application does not modify rclone configuration or credentials.
+See [`config.zero-leftover.example.json`](config.zero-leftover.example.json) for
+a ready-made zero-leftover preset. The application does not modify rclone
+configuration or credentials.
 
 ### Environment overrides
 
@@ -1393,18 +1442,22 @@ transcoder emits the flat OCI layout uDocker expects.
 
 ### uDocker fails to start processes in a restricted notebook
 
-uDocker's default P1 mode uses PRoot/ptrace. Some hardened kernels or notebook
-sandboxes block ptrace. Try another execution mode for the affected container:
+uDocker's default `P1` mode uses PRoot/`ptrace`. Some hardened kernels or
+restricted sandboxes block `ptrace`. With `udocker.execmode: "auto"`, `dpull`
+probes `PTRACE_TRACEME` and selects `F1` automatically when `ptrace` is blocked
+(without auto-probing `F2`–`F4` or silently patching ELF binaries). If a
+specific workload needs `F2`–`F4` or `P2`, pass it explicitly:
 
 ```bash
-udocker setup --execmode=F2 <container>    # fakechroot, no ptrace
-# or
-udocker setup --execmode=P2 <container>
+dpull env-1:latest --execmode F2    # fakechroot with patched ld.so
+# or on an existing container:
+udocker setup --execmode=F1 <container>
 ```
 
-This is a uDocker/PRoot limitation, not a docker-drive limitation. The same
-rootless path used here (non-root user, PRoot, no Docker daemon) is what the
-runtime matrix exercises.
+Note that `F3`/`F4` patch ELF binaries in place and enlarge `ROOT/`. `dpush`
+resets `F1`–`F4` containers back to `P1` temporarily before archiving `ROOT/`
+(restoring symlinks, `ld.so`, and ELF interpreters so archives stay portable) and
+re-applies the prior mode if `--keep-local` is used or the push fails.
 
 ### uDocker container name errors
 
@@ -1516,7 +1569,7 @@ modules/
 ├── udocker_cli.py      uDocker CLI wrapper and output parsing
 ├── udocker_manager.py  uDocker inspect/load/create/start/stop + tar backend
 ├── image_archive.py    portable image producer, transcode and structure verify
-├── rclone_manager.py   native rclone operations and verification
+├── rclone_manager.py   rclone CLI wrapper + direct local/FUSE filesystem backend
 ├── volume_manager.py   mount classification and ownership analysis
 ├── version_manager.py  cloud layout, manifests, publish, latest, verify, list
 ├── backup_manager.py   dpush orchestration and failure handling
@@ -1552,10 +1605,30 @@ Standard-library Python only. No third-party Python packages are required.
   Docker-sourced volume is not reproduced on a uDocker target.
 - uDocker 1.3.17's `rmi` reference-counts digest-named layer symlinks but not
   the `container.json` symlink, so removing one tag can delete an image config
-  shared by other tags. docker-drive only removes `docker-drive/*` image tags
-  that are unused by containers, and a restore that finds an unusable local
-  image removes and reloads it from the verified backup. If you manually share
-  one image configuration under several tags, remove them deliberately.
+  shared by other tags. By default, docker-drive only removes `docker-drive/*`
+  image tags that are unused by containers; when `cleanup.remove_source_image`
+  is `true` (or `--purge-source-image` / `--zero-leftover` is passed), unused
+  non-`docker-drive/*` source/base image tags are removed too (still retained
+  if used by another container). A restore that finds an unusable local image
+  removes and reloads it from the verified backup. If you manually share one
+  image configuration under several tags, remove them deliberately.
+- uDocker 1.3.x has no `:ro` bind mount flag (`Uvolume.split` splits on the
+  first `:` only); read-only mounts are attached read-write and `dpull` warns
+  explicitly.
+- On the direct local/FUSE Drive backend, publishing copies from
+  `_staging/<run>` to `<env>/<tag>` (a local read plus write unless cached by
+  the FUSE daemon), and SHA-256 read-back verifies what the mount exposes
+  (which may be local page cache until the mount finishes syncing to cloud
+  storage). Local writes use temp file + `fsync` + `os.replace`; `move_file()`
+  falls back to copy+unlink only on `EXDEV`.
+- App-owned restore directories outside `~` (e.g. `/tmp`) are retained with an
+  explicit notice unless `--allow-outside-home` or `cleanup.allow_outside_home:
+  true` is set. Protected system roots and `remote_root` are always blocked.
+- `prune_unused_layers()` locks `<topdir>/.docker-drive-repo.lock` to serialize
+  docker-drive processes, but external `udocker` CLI commands do not take this
+  lock.
+- On uDocker, "0 B local" means `0 B` of container, image, layer, and repo
+  data; fixed engine binaries under `~/.udocker/{bin,lib,doc}` stay installed.
 - Host PID/IPC/user namespaces are not restored; on Docker host networking is
   replaced by an isolated bridge network and reported.
 - Compose is generated as documentation for Docker restores; the container is

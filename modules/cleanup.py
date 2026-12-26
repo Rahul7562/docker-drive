@@ -26,6 +26,8 @@ class CleanupResult:
     free_before: int = 0
     free_after: int = 0
     instance_root: Optional[str] = None
+    leftover_data_bytes: int = 0
+    leftover_summary: str = ""
 
     @property
     def reclaimed(self) -> int:
@@ -55,8 +57,11 @@ def _overlaps(path: str, others: Iterable[dict[str, Any]]) -> list[str]:
     return sorted(set(users))
 
 
-def _app_instance_for_container(config, docker, container: dict[str, Any], plans: list[MountPlan]) -> Optional[str]:
-    """Find a verified app-owned restore directory for the selected container."""
+def _app_instance_for_container(
+    config, docker, container: dict[str, Any], plans: list[MountPlan],
+    *, allow_outside_home: bool = False,
+) -> tuple[Optional[str], Optional[str]]:
+    """Return ``(instance_root, retained_reason)`` for a verified app-owned restore dir."""
     labels = (container.get("Config") or {}).get("Labels") or {}
     instance = labels.get(config.label_instance)
     candidates: list[str] = []
@@ -76,21 +81,28 @@ def _app_instance_for_container(config, docker, container: dict[str, Any], plans
                 candidates.append(root)
     candidates = [os.path.realpath(x) for x in candidates if x]
     if not candidates:
-        return None
+        return None, None
     root = candidates[0]
     if any(os.path.realpath(c) != root for c in candidates):
-        return None
-    if not util.path_is_within(os.path.realpath(root), os.path.realpath(os.path.expanduser("~"))):
-        return None
+        return None, None
     meta = load_instance_meta(root)
     if not meta or meta.get("app_owned") is not True:
-        return None
+        return None, None
     if meta.get("container") and meta.get("container") != docker.container_name(container):
-        return None
-    return root
+        return None, None
+    home = os.path.realpath(os.path.expanduser("~"))
+    if not util.path_is_within(root, home) and not allow_outside_home:
+        return None, (
+            f"instance directory {root} (outside ~; pass --allow-outside-home "
+            "or set cleanup.allow_outside_home=true to delete it)"
+        )
+    return root, None
 
 
-def plan_cleanup(config, docker, container: dict[str, Any], plans: list[MountPlan]) -> dict[str, Any]:
+def plan_cleanup(
+    config, docker, container: dict[str, Any], plans: list[MountPlan],
+    *, allow_outside_home: Optional[bool] = None,
+) -> dict[str, Any]:
     name = docker.container_name(container)
     others = _other_containers(docker, name)
     sharing = {}
@@ -104,10 +116,18 @@ def plan_cleanup(config, docker, container: dict[str, Any], plans: list[MountPla
             sharing[p.source] = sorted(set(users))
         else:
             sharing[p.source] = _overlaps(p.source, others)
-    instance_root = _app_instance_for_container(config, docker, container, plans)
+    cleanup_cfg = getattr(config, "cleanup", None) or {}
+    allow_outside = (
+        bool(allow_outside_home) if allow_outside_home is not None
+        else bool(cleanup_cfg.get("allow_outside_home", False))
+    )
+    instance_root, retained_reason = _app_instance_for_container(
+        config, docker, container, plans, allow_outside_home=allow_outside,
+    )
     return {
         "container": name,
         "instance_root": instance_root,
+        "instance_retained_reason": retained_reason,
         "sharing": sharing,
         "others": [c.get("Name", "").lstrip("/") for c in others],
     }
@@ -122,6 +142,9 @@ def cleanup_local(
     committed_image_ref: str,
     committed_image_id: str,
     authorized_bind_paths: set[str],
+    remove_source_image: bool = False,
+    prune_udocker_layers: bool = False,
+    allow_outside_home: Optional[bool] = None,
     dry_run: bool = False,
 ) -> CleanupResult:
     result = CleanupResult(free_before=int(util.disk_usage(config.data_home).free))
@@ -129,9 +152,12 @@ def cleanup_local(
     labels = (container.get("Config") or {}).get("Labels") or {}
     original_image_id = container.get("Image", "")
     original_image_tags = docker.image_tags(original_image_id) if original_image_id else []
-    plan = plan_cleanup(config, docker, container, plans)
+    plan = plan_cleanup(config, docker, container, plans, allow_outside_home=allow_outside_home)
     instance_root = plan["instance_root"]
+    instance_retained_reason = plan.get("instance_retained_reason")
     result.instance_root = instance_root
+    if instance_retained_reason:
+        result.retained.append(instance_retained_reason)
     instance_meta = load_instance_meta(instance_root) if instance_root else None
     network_name = (instance_meta or {}).get("network")
     others = _other_containers(docker, name)
@@ -169,6 +195,10 @@ def cleanup_local(
             continue
         if p.source in authorized_bind_paths:
             bind_delete.append(p.source)
+        elif instance_retained_reason and find_instance_root(p.source):
+            bind_retain.append(
+                f"bind {p.source} (retained: app-owned instance directory is outside ~)"
+            )
         else:
             bind_retain.append(
                 f"bind {p.source} (retained: external path needs --authorize-bind-delete {p.source})"
@@ -189,6 +219,12 @@ def cleanup_local(
             result.removed.append(f"bind {src}")
         result.removed.append(f"container {name}")
         result.removed.append(f"image {committed_image_ref}")
+        ours = (list(original_image_tags) if remove_source_image
+                else [t for t in original_image_tags if t.startswith("docker-drive/")])
+        for tag in ours:
+            result.removed.append(f"image {tag}")
+        if prune_udocker_layers and hasattr(docker, "prune_unused_layers"):
+            result.removed.append("orphaned uDocker layers and empty repo dirs")
         return result
 
     # Measure before deleting.
@@ -201,7 +237,11 @@ def cleanup_local(
     try:
         state = container.get("State") or {}
         if state.get("Running"):
-            docker.stop(name, timeout=int(config.docker.get("stop_timeout_seconds", 30)))
+            timeout_cfg = (
+                config.udocker if getattr(docker, "name", "docker") == "udocker"
+                else config.docker
+            )
+            docker.stop(name, timeout=int(timeout_cfg.get("stop_timeout_seconds", 30)))
         docker.remove_container(name)
         result.removed.append(f"container {name}")
     except Exception as exc:
@@ -224,14 +264,18 @@ def cleanup_local(
                 )
 
     # Delete authorized external bind paths (never app-owned instance contents here).
-    protected = [
+    remote_root = getattr(config, "remote_root", "") or ""
+    cleanup_cfg = getattr(config, "cleanup", None) or {}
+    hard_protected = [
         os.path.expanduser("~"),
         os.getcwd(),
         config.data_home,
         docker.docker_root() if hasattr(docker, "docker_root") else "",
         "/var/lib/docker",
         os.path.expanduser("~/cloud"),
-    ] + [str(x) for x in (config.cleanup.get("protected_paths") or [])]
+        remote_root if os.path.isabs(remote_root) else "",
+    ] + [str(x) for x in (cleanup_cfg.get("protected_paths") or [])]
+    protected = list(hard_protected)
     if instance_root:
         protected.append(instance_root)
     all_bind_sources = [p.source for p in plans if p.kind == "bind"]
@@ -259,14 +303,9 @@ def cleanup_local(
             if _overlaps(instance_root, others):
                 result.retained.append(f"instance directory {instance_root} (shared with another container)")
             else:
-                # instance_root is on the protected list so that deleting a
-                # parent bind cannot remove it, but deleting the app-owned
-                # instance itself is the whole point.  Exclude only the exact
-                # target from the protection check.
-                instance_protected = [
-                    p for p in protected
-                    if p and os.path.realpath(p) != os.path.realpath(instance_root)
-                ]
+                # Never strip hard-protected roots (e.g. ~, cwd, remote_root, data_home)
+                # even if an app-owned marker was forged inside one of them.
+                instance_protected = list(hard_protected)
                 real = util.validate_deletable_path(instance_root, protected_roots=instance_protected)
                 docker.remove_tree_as_root(real, protected_roots=instance_protected)
                 result.removed.append(f"instance directory {instance_root}")
@@ -288,10 +327,12 @@ def cleanup_local(
     except Exception as exc:
         result.failures.append(f"image {committed_image_ref}: {exc}")
 
-    # Remove exclusively-owned restored image references (docker-drive/* only).
+    # Remove exclusively-owned restored image references (docker-drive/* by
+    # default, or any unused source image tag when remove_source_image=True).
     try:
         users = docker.image_users(original_image_id) if original_image_id else []
-        ours = [t for t in original_image_tags if t.startswith("docker-drive/")]
+        ours = (list(original_image_tags) if remove_source_image
+                else [t for t in original_image_tags if t.startswith("docker-drive/")])
         if users:
             if ours:
                 result.retained.append(f"image {original_image_id[:19]} (used by: {', '.join(users)})")
@@ -305,6 +346,16 @@ def cleanup_local(
                     result.failures.append(f"image {tag}: {exc}")
     except Exception as exc:
         result.failures.append(f"original image cleanup: {exc}")
+
+    # Prune orphaned uDocker layer blobs and empty repo dirs when requested.
+    if prune_udocker_layers and hasattr(docker, "prune_unused_layers"):
+        try:
+            n_layers, b_layers = docker.prune_unused_layers()
+            if n_layers:
+                result.removed.append(f"{n_layers} orphaned uDocker layer(s) ({util.format_bytes(b_layers)})")
+                result.removed_bytes += b_layers
+        except Exception as exc:
+            result.failures.append(f"uDocker layer prune: {exc}")
 
     # Remove app-managed network for a restored instance, if unused and labelled.
     if network_name:
@@ -325,6 +376,18 @@ def cleanup_local(
     inst = labels.get(config.label_instance)
     if inst:
         util.remove_file(config.instance_meta_path(inst))
+
+    if hasattr(docker, "repo_usage_bytes"):
+        with util.suppress(Exception):
+            usage = docker.repo_usage_bytes()
+            result.leftover_data_bytes = int(usage.get("data_total") or 0)
+            result.leftover_summary = (
+                f"{util.format_bytes(result.leftover_data_bytes)} data "
+                f"(containers {util.format_bytes(usage['containers'])}, "
+                f"layers {util.format_bytes(usage['layers'])}, "
+                f"repos {util.format_bytes(usage['repos'])}; "
+                f"tooling {util.format_bytes(usage['tooling'])})"
+            )
 
     result.free_after = int(util.disk_usage(config.data_home).free)
     return result

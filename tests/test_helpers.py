@@ -24,6 +24,10 @@ from modules.docker_manager import DockerManager  # noqa: E402
 from modules.udocker_manager import UdockerManager  # noqa: E402
 
 
+def _gzip_bin() -> str:
+    return shutil.which("pigz") or shutil.which("gzip") or ""
+
+
 @unittest.skipUnless(os.environ.get("DDM_RUN_DOCKER_TESTS") == "1",
                      "set DDM_RUN_DOCKER_TESTS=1 to run Docker helper tests")
 class TestTarHelpers(unittest.TestCase):
@@ -43,10 +47,16 @@ class TestTarHelpers(unittest.TestCase):
             shutil.rmtree(cls.root, ignore_errors=True)
 
     def _extract(self, target: str, gz_bytes: bytes) -> subprocess.CompletedProcess:
-        raw = subprocess.run(["pigz", "-dc"], input=gz_bytes, stdout=subprocess.PIPE, check=True)
+        gz_bin = _gzip_bin()
+        if not gz_bin:
+            self.skipTest("neither pigz nor gzip is available")
+        raw = subprocess.run([gz_bin, "-dc"], input=gz_bytes, stdout=subprocess.PIPE, check=True)
         return subprocess.run(self.docker.extract_cmd(target), input=raw.stdout, capture_output=True)
 
     def test_sparse_file_roundtrip(self):
+        gz_bin = _gzip_bin()
+        if not gz_bin:
+            self.skipTest("neither pigz nor gzip is available")
         src = os.path.join(self.root, "sparse-src")
         dst = os.path.join(self.root, "sparse-dst")
         os.makedirs(src)
@@ -56,10 +66,13 @@ class TestTarHelpers(unittest.TestCase):
             fh.write(b"START")
             fh.seek(20 * 1024 * 1024 - 3)
             fh.write(b"END")
-        tar = subprocess.Popen(self.docker.tar_create_cmd(bind_path=src), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        gz = subprocess.run(["pigz", "-1"], stdin=tar.stdout, stdout=subprocess.PIPE, check=True)
-        tar.stderr.read()
-        self.assertEqual(tar.wait(), 0)
+        with subprocess.Popen(self.docker.tar_create_cmd(bind_path=src), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as tar:
+            gz = subprocess.run([gz_bin, "-1"], stdin=tar.stdout, stdout=subprocess.PIPE, check=True)
+            assert tar.stdout is not None and tar.stderr is not None
+            tar.stdout.close()
+            tar.stderr.read()
+            tar.stderr.close()
+            self.assertEqual(tar.wait(), 0)
         # Sparse input => tiny tar/gzip output, proving --sparse was effective.
         self.assertLess(len(gz.stdout), 256 * 1024)
         result = self._extract(dst, gz.stdout)
@@ -82,7 +95,8 @@ class TestTarHelpers(unittest.TestCase):
                 tf.addfile(info, io.BytesIO(payload))
         target = os.path.join(self.root, "malicious-target")
         os.makedirs(target)
-        result = self._extract(target, open(archive, "rb").read())
+        with open(archive, "rb") as fh:
+            result = self._extract(target, fh.read())
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.root, "escape.txt")))
         self.assertFalse(os.path.exists("/tmp/ddm-escape-test.txt"))
@@ -113,6 +127,9 @@ class TestHostTarHelpers(unittest.TestCase):
         return proc.returncode, err.decode(errors="replace")
 
     def test_sparse_and_xattr_roundtrip(self):
+        gz_bin = _gzip_bin()
+        if not gz_bin:
+            self.skipTest("neither pigz nor gzip is available")
         src = os.path.join(self.root, "src")
         dst = os.path.join(self.root, "dst")
         os.makedirs(src)
@@ -127,13 +144,16 @@ class TestHostTarHelpers(unittest.TestCase):
             xattr_supported = True
         except OSError:
             xattr_supported = False
-        tar = subprocess.Popen(self.udocker.tar_create_cmd(bind_path=src),
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        gz = subprocess.run(["pigz", "-1"], stdin=tar.stdout, stdout=subprocess.PIPE,
-                            check=True)
-        tar.stderr.read()
-        self.assertEqual(tar.wait(), 0)
-        plain = subprocess.run(["pigz", "-dc"], input=gz.stdout,
+        with subprocess.Popen(self.udocker.tar_create_cmd(bind_path=src),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as tar:
+            gz = subprocess.run([gz_bin, "-1"], stdin=tar.stdout, stdout=subprocess.PIPE,
+                                check=True)
+            assert tar.stdout is not None and tar.stderr is not None
+            tar.stdout.close()
+            tar.stderr.read()
+            tar.stderr.close()
+            self.assertEqual(tar.wait(), 0)
+        plain = subprocess.run([gz_bin, "-dc"], input=gz.stdout,
                                stdout=subprocess.PIPE, check=True).stdout
         rc, err = self._extract(dst, plain)
         self.assertEqual(rc, 0, err)

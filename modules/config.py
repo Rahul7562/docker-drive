@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import shutil
+import urllib.parse
 from typing import Any
 
 from . import util
@@ -48,6 +49,8 @@ DEFAULTS: dict[str, Any] = {
         "tar_bin": "tar",
         "tar_flags": [],
         "stop_timeout_seconds": 30,
+        "execmode": "auto",  # auto | P1 | P2 | F1 | F2 | F3 | F4
+        "drop_image_after_create": False,
     },
     "restore": {
         "port_conflict": "fail",  # fail | auto
@@ -55,6 +58,9 @@ DEFAULTS: dict[str, Any] = {
     },
     "cleanup": {
         "delete_binds": False,
+        "remove_source_image": False,
+        "prune_udocker_layers": False,
+        "allow_outside_home": False,
         "protected_paths": [],
     },
     "verification": {
@@ -79,6 +85,73 @@ def _deep_merge(base: dict, override: dict) -> dict:
         else:
             out[key] = value
     return out
+
+
+def _parse_file_uri(spec: str) -> str:
+    """Parse a local file:// URI into an absolute POSIX path."""
+    if "\x00" in spec or "\n" in spec:
+        raise util.AppError(f"configuration error: invalid character in remote URI: {spec!r}")
+    parsed = urllib.parse.urlsplit(spec)
+    if parsed.scheme != "file":
+        raise util.AppError(f"configuration error: expected file:// URI: {spec!r}")
+    if parsed.netloc not in ("", "localhost"):
+        raise util.AppError(
+            f"configuration error: unsupported non-local file:// host {parsed.netloc!r} in {spec!r}"
+        )
+    path = urllib.parse.unquote(parsed.path or "")
+    if not path or not path.startswith("/"):
+        raise util.AppError(f"configuration error: file:// URI must include an absolute path: {spec!r}")
+    if "\x00" in path or "\n" in path:
+        raise util.AppError(f"configuration error: invalid decoded character in remote URI: {spec!r}")
+    return path
+
+
+def _validate_root_segments(root: str) -> list[str]:
+    if "\x00" in root or "\n" in root:
+        raise util.AppError(f"configuration error: invalid character in rclone.root: {root!r}")
+    parts = [p for p in root.strip("/").split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise util.AppError(f"configuration error: rclone.root must not contain '..': {root!r}")
+    return parts
+
+
+def _normalize_local_base(spec: str) -> str:
+    base = _parse_file_uri(spec) if spec.startswith("file://") else os.path.expanduser(spec)
+    if "\x00" in base or "\n" in base:
+        raise util.AppError(f"configuration error: invalid character in local remote path: {spec!r}")
+    if not base.startswith("/"):
+        raise util.AppError(f"configuration error: local remote path must be absolute: {spec!r}")
+    norm = os.path.normpath(base)
+    return norm or "/"
+
+
+def _resolve_remote_root(remote: str, root: str, override: str) -> tuple[bool, str]:
+    if override:
+        if override.startswith(("file://", "/", "~")):
+            combined = _normalize_local_base(override)
+            raw_parts = [p for p in override.split("/") if p]
+            if any(p == ".." for p in raw_parts):
+                raise util.AppError(f"configuration error: remote override must not contain '..': {override!r}")
+            return True, combined
+        if not override.strip():
+            raise util.AppError("configuration error: empty remote override")
+        return False, override.rstrip("/")
+
+    if remote.startswith(("file://", "/", "~")):
+        base = _normalize_local_base(remote)
+        parts = _validate_root_segments(root)
+        combined = os.path.normpath(base.rstrip("/") + "/" + "/".join(parts)) if parts else base
+        if not util.path_is_within(combined, base):
+            raise util.AppError(f"configuration error: rclone.root escapes local remote {base!r}: {root!r}")
+        return True, combined
+
+    if not remote.endswith(":"):
+        remote += ":"
+    if remote == ":":
+        raise util.AppError("configuration error: rclone.remote must name a remote or local/Drive path")
+    parts = _validate_root_segments(root)
+    combined = (remote + "/".join(parts)) if parts else remote
+    return False, combined.rstrip("/")
 
 
 class Config:
@@ -116,12 +189,8 @@ class Config:
 
         remote = str(self.rclone.get("remote") or "").strip()
         root = str(self.rclone.get("root") or "").strip()
-        if not remote.endswith(":"):
-            remote += ":"
-        if remote == ":":
-            raise util.AppError("configuration error: rclone.remote must name a remote (e.g. googledrive:)")
-        combined = remote + root.strip("/")
-        self.remote_root = (remote_override or os.environ.get("DOCKER_DRIVE_REMOTE_ROOT") or combined).rstrip("/")
+        override = (remote_override or os.environ.get("DOCKER_DRIVE_REMOTE_ROOT") or "").strip()
+        self.is_local_remote, self.remote_root = _resolve_remote_root(remote, root, override)
         self.remote_root_overridden = bool(remote_override or os.environ.get("DOCKER_DRIVE_REMOTE_ROOT"))
 
         cfg_path = os.path.expanduser(str(self.rclone.get("config_path") or "")).strip()
@@ -156,7 +225,8 @@ class Config:
         for p in parts:
             if not p or p in (".", "..") or "/" in p or "\x00" in p or "\n" in p:
                 raise util.AppError(f"invalid remote path component: {p!r}")
-        return self.remote_root + "".join("/" + p for p in parts)
+        base = self.remote_root.rstrip("/")
+        return base + "".join("/" + p for p in parts)
 
     def env_remote(self, env: str) -> str:
         return self.rclone_path(env)

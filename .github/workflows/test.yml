@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, udocker-drive ]
   pull_request:
 
 jobs:
@@ -13,16 +13,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install pigz
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pigz
       - name: Compile check
         run: python3 -m compileall -q docker_drive.py modules tests
       - name: Unit tests
-        run: python3 -m unittest discover -s tests -v
+        run: python3 -W default -m unittest discover -s tests -v
       - name: Docker helper tests (sparse/xattr + malicious tar)
         env:
           DDM_RUN_DOCKER_TESTS: "1"
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq pigz
           docker pull debian:trixie
           python3 -m unittest tests.test_helpers -v
 
@@ -36,15 +38,23 @@ jobs:
       - name: Install rclone and base images
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq rclone
+          sudo apt-get install -y -qq rclone pigz
           docker pull busybox:latest
           docker pull debian:trixie
-      - name: Install docker-drive
+      - name: Install docker-drive (rclone backend)
         run: |
           DDM_SOURCE_DIR="$PWD" ./install.sh --no-bashrc --no-rclone
-      - name: Existing Docker -> Docker end-to-end regression
+      - name: Existing Docker -> Docker end-to-end regression (rclone :local:)
         env:
           DOCKER_DRIVE_REMOTE_ROOT: ":local:/tmp/ddm-ci/Docker-Images-Test/e2e"
           DDM_TEST_CONFIRM: "1"
         run: |
+          python3 tests/integration_test.py
+      - name: Install docker-drive (direct filesystem backend) and run Docker E2E
+        env:
+          DOCKER_DRIVE_REMOTE_ROOT: "/tmp/ddm-ci/Docker-Images-Direct"
+          DDM_TEST_CONFIRM: "1"
+        run: |
+          mkdir -p /tmp/ddm-ci/Docker-Images-Direct
+          DDM_SOURCE_DIR="$PWD" ./install.sh --no-bashrc --no-rclone --remote /tmp/ddm-ci/Docker-Images-Direct --remote-root ""
           python3 tests/integration_test.py

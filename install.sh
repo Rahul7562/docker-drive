@@ -3,7 +3,7 @@
 # Docker Drive Environment Manager installer.
 #
 # One-line install:
-#   curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Rahul7562/docker-drive/udocker-drive/install.sh | bash
 #
 # Local checkout install:
 #   git clone https://github.com/Rahul7562/docker-drive.git
@@ -23,18 +23,18 @@
 #   DDM_BASHRC          shell rc file to edit (default: ~/.bashrc)
 #   DOCKER_DRIVE_PYTHON python interpreter (default: python3)
 #   DDM_RCLONE_BIN      rclone executable (default: rclone)
-#   DDM_REMOTE          rclone remote, e.g. "gdrive:"
+#   DDM_REMOTE          rclone remote (e.g. "gdrive:") or local/FUSE Drive path (e.g. "/path/to/MyDrive")
 #   DDM_REMOTE_ROOT     remote directory (default: Docker-Images)
 #   DDM_REPO_OWNER      GitHub owner (default: Rahul7562)
 #   DDM_REPO_NAME       GitHub repository (default: docker-drive)
-#   DDM_REF             branch/tag/commit to download (default: main)
+#   DDM_REF             branch/tag/commit to download (default: udocker-drive)
 #   DDM_SOURCE_DIR      install from a local directory instead of GitHub
 #
 set -euo pipefail
 
 REPO_OWNER="${DDM_REPO_OWNER:-Rahul7562}"
 REPO_NAME="${DDM_REPO_NAME:-docker-drive}"
-REPO_REF="${DDM_REF:-main}"
+REPO_REF="${DDM_REF:-udocker-drive}"
 INSTALL_DIR="${DOCKER_DRIVE_HOME:-$HOME/.local/share/docker-drive}"
 BIN_DIR="${DDM_BIN_DIR:-$HOME/.local/bin}"
 BASHRC="${DDM_BASHRC:-$HOME/.bashrc}"
@@ -48,6 +48,7 @@ WITH_DEPS=0
 WITH_UDOCKER=0
 EDIT_BASHRC=1
 CONFIGURE_RCLONE="auto"
+LOCAL_REMOTE=0
 RCLONE_READY=0
 TMP_DIR=""
 
@@ -76,19 +77,21 @@ Options:
                         with apt-get, dnf, yum, pacman, zypper or apk
   --with-udocker        install uDocker (rootless) under ~/.local/share
                         when no operational runtime is present
-  --remote NAME:        use this rclone remote (default: auto-detect)
+  --remote SPEC         rclone remote (e.g. gdrive:) or local/FUSE Drive path
+                        (e.g. /path/to/MyDrive or file:///path/to/MyDrive)
   --remote-root PATH    remote directory (default: Docker-Images)
   --configure-rclone    run "rclone config" if no remote is configured
-  --no-rclone           skip rclone detection/configuration and remote checks
+  --no-rclone           skip rclone detection/installation/configuration and checks
   --no-bashrc           do not edit the shell rc file; print the PATH line
   --bashrc PATH         edit this shell rc file instead of ~/.bashrc
-  --uninstall           remove the application and its command entry points
-  --purge               with --uninstall, also remove config.json/runtime data
+  --uninstall           remove application files and commands (keeps config.json/data)
+  --purge               with --uninstall, also remove config.json and runtime data
   --help                show this help
 
 After installation:
   config file : \$DOCKER_DRIVE_HOME/config.json
-  cloud path  : <rclone.remote><rclone.root>/<environment>/<version>/
+  cloud path  : <rclone.remote><rclone.root>/<environment>/<version>/  (rclone)
+                or <rclone.remote>/<rclone.root>/<environment>/<version>/ (local/FUSE)
 EOF
 }
 
@@ -145,15 +148,27 @@ run_privileged() {
     fi
 }
 
+is_local_remote_spec() {
+    case "$1" in
+        /*|~*|file://*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 install_dependencies() {
+    local want_rclone=1
+    if [ "$CONFIGURE_RCLONE" = "0" ] || [ "$LOCAL_REMOTE" -eq 1 ]; then
+        want_rclone=0
+    fi
     local missing=()
     local tool
     for tool in python3 tar gzip; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
-    for tool in rclone pigz; do
-        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-    done
+    if [ "$want_rclone" -eq 1 ]; then
+        command -v rclone >/dev/null 2>&1 || missing+=("rclone")
+    fi
+    command -v pigz >/dev/null 2>&1 || missing+=("pigz")
     if ! command -v docker >/dev/null 2>&1 && ! command -v udocker >/dev/null 2>&1; then
         missing+=("docker")
     fi
@@ -161,14 +176,19 @@ install_dependencies() {
         return 0
     fi
 
+    local pkg_hint="docker.io pigz"
+    [ "$want_rclone" -eq 1 ] && pkg_hint="docker.io rclone pigz"
+    local pkg_hint_alt="docker pigz"
+    [ "$want_rclone" -eq 1 ] && pkg_hint_alt="docker rclone pigz"
+
     say "Missing tools: ${missing[*]}"
     if [ "$WITH_DEPS" -ne 1 ]; then
         say "Install hints (choose your distribution):"
-        say "  Debian/Ubuntu : sudo apt-get update && sudo apt-get install -y docker.io rclone pigz"
-        say "  Fedora/RHEL   : sudo dnf install -y docker rclone pigz"
-        say "  Arch          : sudo pacman -Sy --noconfirm docker rclone pigz"
-        say "  openSUSE      : sudo zypper install -y docker rclone pigz"
-        say "  Alpine        : sudo apk add docker rclone pigz"
+        say "  Debian/Ubuntu : sudo apt-get update && sudo apt-get install -y $pkg_hint"
+        say "  Fedora/RHEL   : sudo dnf install -y $pkg_hint_alt"
+        say "  Arch          : sudo pacman -Sy --noconfirm $pkg_hint_alt"
+        say "  openSUSE      : sudo zypper install -y $pkg_hint_alt"
+        say "  Alpine        : sudo apk add $pkg_hint_alt"
         say "Re-run with --with-deps to let this installer try the above automatically."
         return 0
     fi
@@ -178,21 +198,24 @@ install_dependencies() {
         return 0
     fi
 
+    local extra_pkgs=(pigz)
+    [ "$want_rclone" -eq 1 ] && extra_pkgs+=(rclone)
+
     if command -v apt-get >/dev/null 2>&1; then
         run_privileged apt-get update
-        run_privileged apt-get install -y ca-certificates curl python3 tar gzip pigz docker.io rclone
+        run_privileged apt-get install -y ca-certificates curl python3 tar gzip docker.io "${extra_pkgs[@]}"
     elif command -v dnf >/dev/null 2>&1; then
-        run_privileged dnf install -y python3 tar gzip pigz docker rclone
+        run_privileged dnf install -y python3 tar gzip docker "${extra_pkgs[@]}"
     elif command -v yum >/dev/null 2>&1; then
-        run_privileged yum install -y python3 tar gzip pigz docker rclone
+        run_privileged yum install -y python3 tar gzip docker "${extra_pkgs[@]}"
     elif command -v pacman >/dev/null 2>&1; then
-        run_privileged pacman -Sy --noconfirm python tar gzip pigz docker rclone
+        run_privileged pacman -Sy --noconfirm python tar gzip docker "${extra_pkgs[@]}"
     elif command -v zypper >/dev/null 2>&1; then
-        run_privileged zypper install -y python3 tar gzip pigz docker rclone
+        run_privileged zypper install -y python3 tar gzip docker "${extra_pkgs[@]}"
     elif command -v apk >/dev/null 2>&1; then
-        run_privileged apk add python3 tar gzip pigz docker rclone
+        run_privileged apk add python3 tar gzip docker "${extra_pkgs[@]}"
     else
-        warn "no supported package manager found; install Docker, rclone and pigz manually"
+        warn "no supported package manager found; install Docker and pigz${want_rclone:+ (and rclone)} manually"
         return 0
     fi
 
@@ -208,9 +231,10 @@ install_dependencies() {
         fi
     fi
 
-    for tool in rclone pigz; do
-        command -v "$tool" >/dev/null 2>&1 || warn "$tool is still not available; install it manually"
-    done
+    if [ "$want_rclone" -eq 1 ]; then
+        command -v rclone >/dev/null 2>&1 || warn "rclone is still not available; install it manually"
+    fi
+    command -v pigz >/dev/null 2>&1 || warn "pigz is still not available; install it manually"
     command -v docker >/dev/null 2>&1 || \
         warn "Docker is not installed; uDocker can be used instead (see below)"
 }
@@ -297,7 +321,7 @@ check_optional_tools() {
         warn "no operational container runtime found"
         say "Install Docker Engine, or uDocker for rootless/restricted environments:"
         say "  re-run this installer with --with-udocker, or follow:"
-        say "  curl -fsSL https://github.com/indigo-dc/udocker/releases/latest/download/udocker-1.3.17.tar.gz | tar xz -C \$HOME/.local/share"
+        say "  curl -fsSL https://github.com/indigo-dc/udocker/releases/download/1.3.17/udocker-1.3.17.tar.gz | tar xz -C \$HOME/.local/share"
         say "  cd \$HOME/.local/share/udocker-1.3.17 && python3 ./udocker/maincmd.py install"
     fi
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 \
@@ -391,10 +415,46 @@ run_rclone_config() {
 
 setup_rclone() {
     if [ -n "$REMOTE" ]; then
-        case "$REMOTE" in
-            *:) ;;
-            *) REMOTE="$REMOTE:" ;;
-        esac
+        if is_local_remote_spec "$REMOTE"; then
+            LOCAL_REMOTE=1
+        else
+            case "$REMOTE" in
+                *:) ;;
+                *) REMOTE="$REMOTE:" ;;
+            esac
+        fi
+    fi
+
+    if [ "$LOCAL_REMOTE" -eq 1 ]; then
+        local resolved_path=""
+        resolved_path="$(DDM_SPEC="$REMOTE" DDM_ROOT="$REMOTE_ROOT" "$PYTHON_BIN" - <<'PY' 2>/dev/null || true
+import os, sys, urllib.parse
+spec = os.environ["DDM_SPEC"]
+root = os.environ["DDM_ROOT"].strip().strip("/")
+if spec.startswith("file://"):
+    u = urllib.parse.urlsplit(spec)
+    if u.netloc not in ("", "localhost"):
+        sys.exit(1)
+    base = urllib.parse.unquote(u.path or "")
+else:
+    base = os.path.expanduser(spec)
+if not base.startswith("/"):
+    sys.exit(1)
+parts = [p for p in root.split("/") if p and p != "."]
+if any(p == ".." for p in parts):
+    sys.exit(1)
+out = os.path.normpath(base.rstrip("/") + "/" + "/".join(parts)) if parts else (os.path.normpath(base) or "/")
+print(out)
+PY
+)"
+        if [ -n "$resolved_path" ] && [ -d "$resolved_path" ]; then
+            RCLONE_READY=1
+        elif [ -n "$resolved_path" ]; then
+            warn "local/FUSE Drive path does not exist yet: $resolved_path (verify mount before running dpush)"
+        else
+            warn "could not validate local/FUSE Drive path: $REMOTE (root: $REMOTE_ROOT)"
+        fi
+        return 0
     fi
 
     if [ "$CONFIGURE_RCLONE" = "0" ]; then
@@ -484,41 +544,71 @@ PY
 }
 
 print_config_help() {
-    local effective_remote effective_root
-    effective_remote="$("$PYTHON_BIN" - "$INSTALL_DIR/config.json" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1]))["rclone"].get("remote", ""))
+    local effective_remote effective_root display_path is_local
+    read -r effective_remote effective_root display_path is_local < <("$PYTHON_BIN" - "$INSTALL_DIR/config.json" <<'PY'
+import json, os, sys, urllib.parse
+cfg = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+remote = str(cfg.get("rclone", {}).get("remote", "") or "")
+root = str(cfg.get("rclone", {}).get("root", "") or "")
+if remote.startswith(("file://", "/", "~")):
+    if remote.startswith("file://"):
+        u = urllib.parse.urlsplit(remote)
+        base = urllib.parse.unquote(u.path or "")
+    else:
+        base = os.path.expanduser(remote)
+    parts = [p for p in root.strip("/").split("/") if p and p != "."]
+    path = os.path.normpath(base.rstrip("/") + "/" + "/".join(parts)) if parts else (os.path.normpath(base) or "/")
+    print(remote, root or "<empty>", path, "1")
+else:
+    r = remote if remote.endswith(":") or not remote else remote + ":"
+    print(remote or "<not set>", root or "<empty>", r + root.strip("/"), "0")
 PY
-)"
-    effective_root="$("$PYTHON_BIN" - "$INSTALL_DIR/config.json" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1]))["rclone"].get("root", ""))
-PY
-)"
+)
     say ""
     say "Configuration:"
     say "  file        : $INSTALL_DIR/config.json"
-    say "  rclone bin  : $RCLONE_BIN"
-    say "  remote      : ${effective_remote:-<not set>}"
-    say "  remote root : ${effective_root:-<empty>}"
-    say "  cloud path  : ${effective_remote}${effective_root}/<environment>/<version>/"
-    say ""
-    say "Change cloud storage by editing these keys:"
-    say "  \"rclone\": { \"remote\": \"gdrive:\", \"root\": \"Docker-Images\" }"
-    say ""
-    if [ "$RCLONE_READY" -eq 1 ]; then
-        say "Remote check: ${effective_remote}${effective_root} is reachable."
+    if [ "$is_local" = "1" ]; then
+        LOCAL_REMOTE=1
+        if [ -d "$display_path" ]; then
+            RCLONE_READY=1
+        else
+            RCLONE_READY=0
+        fi
+        say "  backend     : direct local/FUSE filesystem (no rclone needed)"
+        say "  remote      : $effective_remote"
+        say "  remote root : $effective_root"
+        say "  backup path : $display_path/<environment>/<version>/"
     else
+        say "  backend     : rclone ($RCLONE_BIN)"
+        say "  remote      : $effective_remote"
+        say "  remote root : $effective_root"
+        say "  cloud path  : $display_path/<environment>/<version>/"
+    fi
+    say ""
+    say "Change storage backend by editing \"rclone\" in $INSTALL_DIR/config.json:"
+    say "  rclone remote   : { \"remote\": \"gdrive:\", \"root\": \"Docker-Images\" }"
+    say "  local/FUSE path : { \"remote\": \"/path/to/MyDrive\", \"root\": \"docker-drive\" }"
+    say "Zero-leftover preset: $INSTALL_DIR/config.zero-leftover.example.json"
+    say ""
+    if [ "$is_local" = "1" ]; then
+        if [ "$RCLONE_READY" -eq 1 ]; then
+            say "Storage check: $display_path is reachable."
+        else
+            say "Storage check: create or mount $display_path before running dpush."
+        fi
+    elif [ "$RCLONE_READY" -eq 1 ]; then
+        say "Remote check: $display_path is reachable."
+    elif [ "$CONFIGURE_RCLONE" != "0" ]; then
         say "If the remote is not ready:"
         say "  1. Install rclone:  https://rclone.org/install/"
         say "  2. Configure it:    rclone config"
         say "  3. Edit:            $INSTALL_DIR/config.json"
         say "  4. Test it:         $RCLONE_BIN lsd ${effective_remote:-gdrive:}"
+        say ""
+        say "Optional client-side encryption (rclone crypt):"
+        say "  rclone config create gdrive-crypt crypt remote '$display_path'"
+        say "  then set \"remote\": \"gdrive-crypt:\", \"root\": \"\" in config.json"
     fi
-    say ""
-    say "Optional client-side encryption (rclone crypt):"
-    say "  rclone config create gdrive-crypt crypt remote '${effective_remote}${effective_root}'"
-    say "  then set \"remote\": \"gdrive-crypt:\", \"root\": \"\" in config.json"
 }
 
 # ---------------------------------------------------------------- shell rc
@@ -597,6 +687,9 @@ PY
 # ---------------------------------------------------------------- install
 
 install_app() {
+    if [ -n "$REMOTE" ] && is_local_remote_spec "$REMOTE"; then
+        LOCAL_REMOTE=1
+    fi
     install_dependencies
     require_basic_tools
     if [ "$WITH_UDOCKER" -eq 1 ]; then
@@ -630,6 +723,7 @@ install_app() {
         -cf - .) | tar -xf - -C "$INSTALL_DIR"
 
     chmod 644 "$INSTALL_DIR/config.example.json" 2>/dev/null || true
+    chmod 644 "$INSTALL_DIR/config.zero-leftover.example.json" 2>/dev/null || true
     chmod 755 "$INSTALL_DIR/docker_drive.py" 2>/dev/null || true
 
     setup_rclone
@@ -666,6 +760,12 @@ install_app() {
     say "  2. Verify runtime: docker info   (or: udocker version)"
     if [ "$RCLONE_READY" -eq 1 ]; then
         say "  3. Start using it: dpush <container>:<tag>"
+    elif [ "$LOCAL_REMOTE" -eq 1 ]; then
+        say "  3. Verify/mount the local Drive path in $INSTALL_DIR/config.json"
+        say "  4. Start using it: dpush <container>:<tag>"
+    elif [ "$CONFIGURE_RCLONE" = "0" ]; then
+        say "  3. Configure rclone or a local/FUSE Drive path in $INSTALL_DIR/config.json"
+        say "  4. Start using it: dpush <container>:<tag>"
     else
         say "  3. Set up rclone as shown above"
         say "  4. Start using it: dpush <container>:<tag>"
@@ -682,15 +782,20 @@ uninstall_app() {
         fi
     done
     remove_shell_rc_block
-    if [ -f "$INSTALL_DIR/config.json" ]; then
-        local backup="$HOME/docker-drive-config-$(date +%Y%m%d-%H%M%S).json"
-        cp -p "$INSTALL_DIR/config.json" "$backup"
-        say "  config backup: $backup"
-    fi
-    rm -rf "$INSTALL_DIR"
-    say "  removed $INSTALL_DIR"
     if [ "$PURGE" -eq 1 ]; then
-        say "  (runtime data under the install directory was removed as well)"
+        rm -rf "$INSTALL_DIR"
+        say "  removed $INSTALL_DIR (including config.json and runtime data)"
+    elif [ -d "$INSTALL_DIR" ]; then
+        local item
+        for item in "$INSTALL_DIR"/*; do
+            [ -e "$item" ] || continue
+            case "$(basename "$item")" in
+                config.json|instances|logs|locks|tmp) continue ;;
+                *) rm -rf "$item" ;;
+            esac
+        done
+        say "  removed application files from $INSTALL_DIR"
+        say "  kept config.json and runtime data (use --uninstall --purge to remove everything)"
     fi
     say "Uninstall complete."
 }

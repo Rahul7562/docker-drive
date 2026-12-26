@@ -167,7 +167,8 @@ class TestImageArchive(unittest.TestCase):
 
     def test_produce_structure_and_verify(self):
         archive, meta_path = self._produce()
-        meta = json.load(open(meta_path))
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
         with tarfile.open(archive) as tf:
             names = set(tf.getnames())
             manifest = json.load(tf.extractfile("manifest.json"))
@@ -195,7 +196,8 @@ class TestImageArchive(unittest.TestCase):
 
     def test_fingerprint_matches_loaded_config_contract(self):
         archive, meta_path = self._produce()
-        meta = json.load(open(meta_path))
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
         with tarfile.open(archive) as tf:
             manifest = json.load(tf.extractfile("manifest.json"))
             config = json.load(tf.extractfile(manifest[0]["Config"]))
@@ -303,9 +305,10 @@ class TestImageArchive(unittest.TestCase):
             info = tarfile.TarInfo("manifest.json")
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
-        p = subprocess.run([sys.executable, SCRIPT_DIR, "transcode", "--name", "x:y"],
-                           stdin=open(path, "rb"), stdout=subprocess.DEVNULL,
-                           stderr=subprocess.PIPE)
+        with open(path, "rb") as fh:
+            p = subprocess.run([sys.executable, SCRIPT_DIR, "transcode", "--name", "x:y"],
+                               stdin=fh, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("incomplete", p.stderr.decode())
 
@@ -322,9 +325,10 @@ class TestImageArchive(unittest.TestCase):
                 info.size = len(data)
                 info.mode = member.mode
                 dst.addfile(info, io.BytesIO(data))
-        p = subprocess.run([sys.executable, SCRIPT_DIR, "verify"],
-                           stdin=open(out, "rb"), stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE)
+        with open(out, "rb") as fh:
+            p = subprocess.run([sys.executable, SCRIPT_DIR, "verify"],
+                               stdin=fh, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("diff_ids", p.stderr.decode())
 
@@ -428,9 +432,11 @@ class TestStreamFlags(unittest.TestCase):
         config.rclone_bin = _write_exe(
             os.path.join(self.tmp, "rclone"),
             f'case " $* " in *" cat "*) cat "{remote}" ;; esac\nexit 0\n')
+        with open(remote, "rb") as fh:
+            expected_sha = hashlib.sha256(fh.read()).hexdigest()
         result = stream.download_stream(
             config, "remote:file", [["cat"], ["dd", "of=" + out, "bs=4096", "status=none"]],
-            "chain", expected_sha256=hashlib.sha256(open(remote, "rb").read()).hexdigest(),
+            "chain", expected_sha256=expected_sha,
             expected_size=os.path.getsize(remote),
         )
         with open(out, "rb") as fh:
@@ -449,7 +455,8 @@ class TestConfigDefaults(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="ddm-cfg-")
         try:
             path = os.path.join(tmp, "old.json")
-            json.dump({"rclone": {"remote": "gdrive:", "root": "Docker-Images"}}, open(path, "w"))
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"rclone": {"remote": "gdrive:", "root": "Docker-Images"}}, fh)
             cfg = load_config(path_override=path, remote_override="gdrive:Docker-Images")
             self.assertEqual(cfg.runtime["preference"], "auto")
             self.assertEqual(cfg.udocker["tar_bin"], "tar")
@@ -474,6 +481,854 @@ class TestProtectedDeleteEquality(unittest.TestCase):
             self.assertEqual(util.validate_deletable_path(target, protected_roots=[tmp]), target)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestUdockerExecmodeAndZeroLeftover(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ddm-zl-")
+        self.config = _make_config(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_config_defaults_include_new_keys(self):
+        self.assertEqual(DEFAULTS["udocker"]["execmode"], "auto")
+        self.assertFalse(DEFAULTS["udocker"]["drop_image_after_create"])
+        self.assertFalse(DEFAULTS["cleanup"]["remove_source_image"])
+        self.assertFalse(DEFAULTS["cleanup"]["prune_udocker_layers"])
+
+    def test_resolve_execmode_auto_and_explicit(self):
+        from modules.udocker_manager import UdockerManager
+        mgr = UdockerManager(self.config)
+        mgr._ptrace_ok = False
+        self.assertEqual(mgr.resolve_execmode("auto"), "F1")
+        mgr._ptrace_ok = True
+        self.assertEqual(mgr.resolve_execmode("auto"), "P1")
+        self.assertEqual(mgr.resolve_execmode("f3"), "F3")
+        with self.assertRaises(util.UsageError):
+            mgr.resolve_execmode("badmode")
+
+    def test_setup_execmode_invokes_cli(self):
+        from modules.udocker_manager import UdockerManager
+        calls = []
+        mgr = UdockerManager(self.config)
+        mgr._ptrace_ok = False
+        def fake_run(args, **kw):
+            calls.append(list(args))
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        mgr._run = fake_run
+        chosen = mgr.setup_execmode("myenv", "auto")
+        self.assertEqual(chosen, "F1")
+        self.assertEqual(calls, [["setup", "--execmode=F1", "myenv"]])
+
+    def test_prune_unused_layers_keeps_referenced_and_cleans_orphans(self):
+        from modules.udocker_manager import UdockerManager
+        top = os.path.join(self.tmp, "udocker-top")
+        layers = os.path.join(top, "layers")
+        repo_tag = os.path.join(top, "repos", "debian", "bookworm")
+        empty_repo = os.path.join(top, "repos", "old", "tag")
+        os.makedirs(layers)
+        os.makedirs(repo_tag)
+        os.makedirs(empty_repo)
+        kept = os.path.join(layers, "sha256:aaa")
+        named = os.path.join(layers, "sha256:bbb")
+        orphan = os.path.join(layers, "sha256:ccc")
+        for p, data in ((kept, b"1111"), (named, b"2222"), (orphan, b"333333")):
+            with open(p, "wb") as fh:
+                fh.write(data)
+        os.symlink(kept, os.path.join(repo_tag, "link-to-aaa"))
+        with open(os.path.join(repo_tag, "sha256:bbb"), "wb") as fh:
+            fh.write(b"ref")
+        mgr = UdockerManager(self.config)
+        mgr._topdir = top
+        n_removed, b_removed = mgr.prune_unused_layers()
+        self.assertEqual(n_removed, 1)
+        self.assertEqual(b_removed, 6)
+        self.assertTrue(os.path.exists(kept))
+        self.assertTrue(os.path.exists(named))
+        self.assertFalse(os.path.exists(orphan))
+        self.assertFalse(os.path.exists(empty_repo))
+        self.assertTrue(os.path.isdir(repo_tag))
+
+    def test_cleanup_local_remove_source_image_toggle(self):
+        from modules.cleanup import cleanup_local
+
+        class FakeDocker:
+            name = "udocker"
+            def __init__(self, image_in_use=False):
+                self.image_in_use = image_in_use
+                self.removed_images = []
+                self.pruned = 0
+                self.containers = [{
+                    "Name": "/myenv",
+                    "Image": "debian:bookworm-slim",
+                    "State": {"Running": False},
+                    "Config": {"Labels": {}},
+                    "Mounts": [],
+                }]
+            def inspect_all_containers(self): return list(self.containers)
+            def container_name(self, c): return c["Name"].lstrip("/")
+            def image_tags(self, img): return [img] if img else []
+            def image_users(self, img): return ["other"] if self.image_in_use else []
+            def image_exists(self, ref): return ref == "debian:bookworm-slim"
+            def remove_container(self, name): self.containers = []
+            def remove_image(self, ref): self.removed_images.append(ref)
+            def prune_unused_layers(self):
+                self.pruned += 1
+                return (2, 1024)
+            def repo_usage_bytes(self):
+                return {"containers": 0, "layers": 0, "repos": 0, "data_total": 0, "tooling": 100, "total": 100}
+
+        # Default retains non-docker-drive/* base image.
+        d1 = FakeDocker()
+        r1 = cleanup_local(
+            self.config, d1, d1.containers[0], [],
+            committed_image_ref="docker-drive/myenv:1", committed_image_id="id1",
+            authorized_bind_paths=set(), remove_source_image=False, prune_udocker_layers=False,
+        )
+        self.assertEqual(d1.removed_images, [])
+        self.assertEqual(d1.pruned, 0)
+        self.assertEqual(r1.leftover_data_bytes, 0)
+
+        # remove_source_image=True + prune removes unused base image and orphans.
+        d2 = FakeDocker()
+        r2 = cleanup_local(
+            self.config, d2, d2.containers[0], [],
+            committed_image_ref="docker-drive/myenv:1", committed_image_id="id2",
+            authorized_bind_paths=set(), remove_source_image=True, prune_udocker_layers=True,
+        )
+        self.assertEqual(d2.removed_images, ["debian:bookworm-slim"])
+        self.assertEqual(d2.pruned, 1)
+        self.assertIn("image debian:bookworm-slim", r2.removed)
+
+        # Shared image is still protected even with remove_source_image=True.
+        d3 = FakeDocker(image_in_use=True)
+        r3 = cleanup_local(
+            self.config, d3, d3.containers[0], [],
+            committed_image_ref="docker-drive/myenv:1", committed_image_id="id3",
+            authorized_bind_paths=set(), remove_source_image=True, prune_udocker_layers=False,
+        )
+        self.assertEqual(d3.removed_images, [])
+        self.assertTrue(any("used by: other" in x for x in r3.retained))
+
+    def test_local_drive_backend_works_without_rclone(self):
+        from modules.rclone_manager import RcloneManager
+        mount_root = os.path.join(self.tmp, "cloud", "MyDrive")
+        os.makedirs(mount_root)
+        cfg_path = os.path.join(self.tmp, "local-drive.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"rclone": {"remote": mount_root, "root": "docker-drive"}}, fh)
+        cfg = load_config(path_override=cfg_path)
+        self.assertTrue(cfg.is_local_remote)
+        self.assertEqual(cfg.remote_root, os.path.join(mount_root, "docker-drive"))
+        cfg.rclone_bin = os.path.join(self.tmp, "nonexistent-rclone")
+        mgr = RcloneManager(cfg)
+        mgr.check(create_root=True)
+        target = cfg.rclone_path("env1", "0.0.1", "image.tar.gz")
+        res = stream.upload_stream(cfg, [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'hello'*200)"], target, "img")
+        self.assertTrue(os.path.isfile(target))
+        sz, sha = mgr.hash_remote(target, verify_gzip=True)
+        self.assertEqual(sz, res.compressed_size)
+        self.assertEqual(sha, res.sha256)
+        out = os.path.join(self.tmp, "out.bin")
+        stream.download_stream(cfg, target, [sys.executable, "-c", f"import sys; open({out!r},'wb').write(sys.stdin.buffer.read())"],
+                               "img", expected_sha256=sha, expected_size=sz)
+        with open(out, "rb") as fh:
+            self.assertEqual(fh.read(), b"hello" * 200)
+        mgr.write_bytes(cfg.rclone_path("env1", "latest.json"), b'{"ok":true}')
+        self.assertEqual(mgr.read_json(cfg.rclone_path("env1", "latest.json")), {"ok": True})
+        self.assertEqual(mgr.list_dirs(cfg.remote_root), ["env1"])
+        mgr.purge(cfg.rclone_path("env1"))
+        self.assertEqual(mgr.list_dirs(cfg.remote_root), [])
+
+
+class TestConfigLocalRemoteEdgeCases(unittest.TestCase):
+    def _cfg(self, tmp, remote, root="", override=None):
+        cfg_path = os.path.join(tmp, "cfg.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"rclone": {"remote": remote, "root": root}}, fh)
+        return load_config(path_override=cfg_path, remote_override=override)
+
+    def test_file_uri_and_root_edge_cases(self):
+        with tempfile.TemporaryDirectory(prefix="ddm-cfg-edge-") as tmp:
+            cfg = self._cfg(tmp, "file://localhost/tmp/x", "dd")
+            self.assertTrue(cfg.is_local_remote)
+            self.assertEqual(cfg.remote_root, "/tmp/x/dd")
+
+            cfg_root = self._cfg(tmp, "/", "")
+            self.assertTrue(cfg_root.is_local_remote)
+            self.assertEqual(cfg_root.remote_root, "/")
+            self.assertEqual(cfg_root.rclone_path("env1"), "/env1")
+
+            cfg_rclone = self._cfg(tmp, "gdrive:", "Docker-Images", override=":local:/tmp/x")
+            self.assertFalse(cfg_rclone.is_local_remote)
+            self.assertEqual(cfg_rclone.remote_root, ":local:/tmp/x")
+
+            cfg_encoded = self._cfg(tmp, "file:///tmp/my%20drive", "dd")
+            self.assertTrue(cfg_encoded.is_local_remote)
+            self.assertEqual(cfg_encoded.remote_root, "/tmp/my drive/dd")
+
+            with self.assertRaises(util.AppError):
+                self._cfg(tmp, "file://", "dd")
+            with self.assertRaises(util.AppError):
+                self._cfg(tmp, "file://otherhost/tmp/x", "dd")
+            with self.assertRaises(util.AppError):
+                self._cfg(tmp, "file:///tmp/a", "../b")
+            with self.assertRaises(util.AppError):
+                self._cfg(tmp, "/tmp/a", "sub/../b")
+            self.assertFalse(DEFAULTS["cleanup"]["allow_outside_home"])
+
+
+class TestLocalBackendSafetyAndAtomicity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ddm-local-safe-")
+        self.root = os.path.join(self.tmp, "drive-root")
+        os.makedirs(self.root)
+        cfg_path = os.path.join(self.tmp, "cfg.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"rclone": {"remote": self.root, "root": ""}}, fh)
+        self.config = load_config(path_override=cfg_path)
+        from modules.rclone_manager import RcloneManager
+        self.mgr = RcloneManager(self.config)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_purge_blocks_root_dotdot_outside_and_symlink_slash(self):
+        sentinel = os.path.join(self.root, "keep.txt")
+        with open(sentinel, "wb") as fh:
+            fh.write(b"important")
+        os.makedirs(os.path.join(self.root, "env"))
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        link = os.path.join(self.root, "link-to-root")
+        os.symlink(self.root, link)
+
+        for bad in (
+            self.root,
+            self.root + "/",
+            os.path.join(self.root, "env", ".."),
+            os.path.join(self.root, "..", "outside"),
+            outside,
+            "/",
+        ):
+            with self.assertRaises(util.AppError, msg=bad):
+                self.mgr.purge(bad)
+
+        # Trailing slash on a symlink pointing to remote_root must unlink only the symlink.
+        self.mgr.purge(link + "/")
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.isfile(sentinel))
+
+        # Top-level remote_root "/docker-drive" must also be refused.
+        top_cfg_path = os.path.join(self.tmp, "top.json")
+        with open(top_cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"rclone": {"remote": "/docker-drive", "root": ""}}, fh)
+        from modules.rclone_manager import RcloneManager
+        top_mgr = RcloneManager(load_config(path_override=top_cfg_path))
+        with self.assertRaises(util.AppError):
+            top_mgr.purge("/docker-drive")
+
+    def test_remove_empty_dir_semantics(self):
+        empty_staging = self.config.rclone_path("_staging")
+        os.makedirs(empty_staging)
+        self.mgr.remove_empty_dir(empty_staging)
+        self.assertFalse(os.path.exists(empty_staging))
+
+        os.makedirs(os.path.join(empty_staging, "active-run"))
+        self.mgr.remove_empty_dir(empty_staging)
+        self.assertTrue(os.path.isdir(empty_staging))
+
+        with self.assertRaises(util.AppError):
+            self.mgr.remove_empty_dir(self.root)
+
+    def test_list_json_has_modtime_and_skips_broken_symlink(self):
+        env_dir = os.path.join(self.root, "env1", "0.0.1")
+        os.makedirs(env_dir)
+        complete = os.path.join(env_dir, "complete.json")
+        with open(complete, "wb") as fh:
+            fh.write(b"{}")
+        os.symlink("/nonexistent/target/xyz", os.path.join(env_dir, "broken-link"))
+        entries = self.mgr.list_json(self.root, recursive=True)
+        entry = next(e for e in entries if e["Path"] == "env1/0.0.1/complete.json")
+        self.assertTrue(entry.get("ModTime", "").endswith("Z"))
+        self.assertIn("T", entry["ModTime"])
+        nonrec = self.mgr.list_json(env_dir, recursive=False)
+        self.assertEqual([e["Name"] for e in nonrec], ["complete.json"])
+        st = self.mgr.stat(complete)
+        self.assertIsNotNone(st)
+        self.assertTrue(st["ModTime"].endswith("Z"))
+
+    def test_atomic_write_upload_copy_and_move_exdev_only(self):
+        import errno as _errno
+        src = os.path.join(self.tmp, "src.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"payload-123")
+        dst = os.path.join(self.root, "sub", "dst.bin")
+        self.mgr.upload_file(src, dst)
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), b"payload-123")
+        self.mgr.write_bytes(os.path.join(self.root, "sub", "meta.json"), b'{"a":1}')
+        dst_dir = os.path.join(self.root, "sub-copy")
+        self.mgr.copy_tree(os.path.join(self.root, "sub"), dst_dir)
+        self.assertEqual(sorted(os.listdir(dst_dir)), ["dst.bin", "meta.json"])
+        self.assertFalse(any(n.startswith(".ddm-tmp-") for n in os.listdir(dst_dir)))
+
+        # Non-EXDEV OSError must not silently copy+unlink.
+        target = os.path.join(self.root, "moved.bin")
+        with mock.patch("os.replace", side_effect=OSError(_errno.EACCES, "denied")):
+            with self.assertRaises(util.AppError):
+                self.mgr.move_file(src, target)
+        self.assertTrue(os.path.exists(src))
+        self.assertFalse(os.path.exists(target))
+
+
+class TestStreamReliability(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ddm-stream-rel-")
+        cfg_path = os.path.join(self.tmp, "cfg.json")
+        self.root = os.path.join(self.tmp, "drive")
+        os.makedirs(self.root)
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"rclone": {"remote": self.root, "root": ""}, "rclone_retries": 1}, fh)
+        self.config = load_config(path_override=cfg_path)
+        self.config.rclone["retries"] = 1
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_upload_enospc_on_dev_full_reports_space_error(self):
+        if not os.path.exists("/dev/full"):
+            self.skipTest("/dev/full unavailable")
+        with self.assertRaises(util.SpaceError) as ctx:
+            stream.upload_stream(
+                self.config,
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 65536)"],
+                "/dev/full",
+                "myimage",
+                retries=1,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("myimage", msg)
+        self.assertNotIn("rclone closed the upload stream early", msg)
+
+    def test_upload_open_failure_includes_label_and_skips_spawn(self):
+        target_is_dir = os.path.join(self.root, "already-a-dir")
+        os.makedirs(target_is_dir)
+        with mock.patch("subprocess.Popen") as popen_mock:
+            with self.assertRaises(util.AppError) as ctx:
+                stream.upload_stream(self.config, ["true"], target_is_dir, "myvol", retries=1)
+        self.assertIn("myvol", str(ctx.exception))
+        popen_mock.assert_not_called()
+
+    def test_upload_handles_zero_write_and_fsync_and_no_rclone_stderr(self):
+        dest = os.path.join(self.root, "out.gz")
+        fsync_calls = []
+        real_fsync = os.fsync
+        def track_fsync(fd):
+            fsync_calls.append(fd)
+            return real_fsync(fd)
+        with mock.patch("os.fsync", side_effect=track_fsync):
+            res = stream.upload_stream(
+                self.config,
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'hello' * 50)"],
+                dest,
+                "img",
+                retries=1,
+            )
+        self.assertGreater(res.compressed_size, 0)
+        self.assertTrue(fsync_calls)
+        self.assertEqual([n for n in os.listdir(self.config.tmp_dir) if "rclone" in n], [])
+
+        bad_dest = os.path.join(self.root, "zero-write.gz")
+        with mock.patch("os.write", return_value=0):
+            with self.assertRaises(stream.TransferError) as ctx:
+                stream.upload_stream(
+                    self.config,
+                    [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'hello')"],
+                    bad_dest,
+                    "zeroimg",
+                    retries=1,
+                )
+        self.assertIn("0 bytes", str(ctx.exception))
+
+    def test_read_oserror_raises_app_error(self):
+        dest = os.path.join(self.root, "in.gz")
+        with open(dest, "wb") as fh:
+            fh.write(b"not-real")
+        with mock.patch("os.read", side_effect=OSError(5, "I/O error")):
+            with self.assertRaises(util.AppError) as ctx:
+                stream.hash_remote(self.config, dest, verify_gzip=False, label="chk")
+        self.assertIn("I/O error", str(ctx.exception))
+
+        import gzip
+        gz_path = os.path.join(self.root, "ok.gz")
+        with gzip.open(gz_path, "wb") as fh:
+            fh.write(b"abc" * 50)
+        with mock.patch("os.write", return_value=0):
+            with self.assertRaises(util.AppError) as ctx:
+                stream.download_stream(
+                    self.config, gz_path, ["cat"], "dlzero",
+                    expected_sha256="0" * 64, expected_size=os.path.getsize(gz_path),
+                )
+        self.assertIn("dlzero", str(ctx.exception))
+        real_read = os.read
+        buf_sz = stream.chunk_size(self.config)
+        def fail_stream_read(fd, n):
+            if n == buf_sz:
+                raise OSError(5, "disk read failed")
+            return real_read(fd, n)
+        with mock.patch("os.read", side_effect=fail_stream_read):
+            with self.assertRaises(util.AppError) as ctx:
+                stream.download_stream(
+                    self.config, gz_path, ["cat"], "dlread",
+                    expected_sha256="0" * 64, expected_size=os.path.getsize(gz_path),
+                )
+        self.assertIn("disk read failed", str(ctx.exception))
+
+
+class TestUdockerProcessAndPruneFixes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ddm-ud-fix-")
+        self.config = _make_config(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_prune_removes_nested_empty_repo_dirs_in_one_pass(self):
+        from modules.udocker_manager import UdockerManager
+        top = os.path.join(self.tmp, "udocker-top")
+        deep = os.path.join(top, "repos", "a", "b", "c", "d")
+        os.makedirs(deep)
+        os.makedirs(os.path.join(top, "layers"))
+        mgr = UdockerManager(self.config)
+        mgr._topdir = top
+        n, b = mgr.prune_unused_layers()
+        self.assertEqual((n, b), (0, 0))
+        self.assertFalse(os.path.exists(os.path.join(top, "repos", "a")))
+        self.assertTrue(os.path.isdir(os.path.join(top, "repos")))
+
+    def test_running_pids_matches_flagged_maincmd_root_exec_and_environ(self):
+        from modules.udocker_manager import UdockerManager
+        cdir = os.path.join(self.tmp, "containers", "cid1")
+        os.makedirs(os.path.join(cdir, "ROOT"))
+        real_cdir = os.path.realpath(cdir)
+        fake_procs = {
+            "101": (["/usr/bin/python3", "-u", "/opt/udocker/maincmd.py", "run", "myenv"], []),
+            "102": ([real_cdir + "/ROOT/lib64/ld-linux-x86-64.so.2", real_cdir + "/ROOT/bin/sh"], []),
+            "103": (["/bin/sleep", "60"], [f"FAKECHROOT_BASE={real_cdir}/ROOT".encode()]),
+            "104": (["/bin/cat", real_cdir + "/container.json"], []),
+            "105": (["/usr/bin/python3", "/opt/image_archive.py", "produce", "--rootfs", real_cdir + "/ROOT"], []),
+            "106": ([real_cdir + "/ROOT2/bin/sh"], []),
+            "107": (["/bin/ls", "myenv"], []),
+        }
+        mgr = UdockerManager(self.config)
+        with mock.patch("os.listdir", return_value=list(fake_procs.keys())), \
+             mock.patch.object(mgr, "_read_cmdline", side_effect=lambda p: fake_procs[str(p)][0]), \
+             mock.patch.object(mgr, "_read_environ", side_effect=lambda p: fake_procs[str(p)][1]):
+            found = mgr.running_pids(cdir, names=["myenv"])
+        self.assertEqual(found, [101, 102, 103])
+
+    def test_container_execmode_and_host_prefixed_symlinks(self):
+        from modules.udocker_manager import UdockerManager
+        cdir = os.path.join(self.tmp, "c1")
+        os.makedirs(os.path.join(cdir, "ROOT", "bin"))
+        with open(os.path.join(cdir, "execmode"), "w", encoding="utf-8") as fh:
+            fh.write("f3\n")
+        mgr = UdockerManager(self.config)
+        self.assertEqual(mgr.container_execmode(cdir), "F3")
+        self.assertFalse(mgr.has_host_prefixed_symlinks(cdir))
+        os.symlink(os.path.realpath(cdir) + "/ROOT/bin/busybox", os.path.join(cdir, "ROOT", "bin", "sh"))
+        self.assertTrue(mgr.has_host_prefixed_symlinks(cdir))
+
+    def test_stop_kills_descendants_even_when_sharing_pgid(self):
+        from modules.udocker_manager import UdockerManager
+        cdir = os.path.join(self.tmp, "c-stop")
+        os.makedirs(cdir)
+        child_pid_file = os.path.join(self.tmp, "child.pid")
+        parent_code = (
+            f"import subprocess, sys, time; "
+            f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"open({child_pid_file!r}, 'w').write(str(c.pid)); "
+            f"time.sleep(30)"
+        )
+        parent = subprocess.Popen([sys.executable, "-c", parent_code])
+        child_pid = None
+        try:
+            import time
+            for _ in range(50):
+                if os.path.isfile(child_pid_file):
+                    with open(child_pid_file, "r", encoding="utf-8") as fh:
+                        text = fh.read().strip()
+                    if text.isdigit():
+                        child_pid = int(text)
+                        break
+                time.sleep(0.05)
+            self.assertIsNotNone(child_pid)
+            mgr = UdockerManager(self.config)
+            mgr._record_for = lambda name: {"id": "c-stop", "names": ["myenv"]}
+            mgr.cli.containers_dir = lambda: self.tmp
+            mgr.running_pids = lambda cd, names=(): [parent.pid]
+            mgr.stop("myenv", timeout=2)
+            parent.wait(timeout=5)
+            # Wait briefly for child process death to be visible.
+            for _ in range(25):
+                if not mgr._pid_alive(child_pid):
+                    break
+                time.sleep(0.05)
+            self.assertFalse(mgr._pid_alive(child_pid))
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=5)
+            if child_pid is not None:
+                with util.suppress(OSError):
+                    os.kill(child_pid, 9)
+
+
+class TestCleanupOutsideHomeAndProtections(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ddm-clean-ext-")
+        self.drive = os.path.join(self.tmp, "drive")
+        os.makedirs(self.drive)
+        cfg_path = os.path.join(self.tmp, "cfg.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"rclone": {"remote": self.drive, "root": ""}}, fh)
+        self.config = load_config(path_override=cfg_path)
+        self.config.docker["stop_timeout_seconds"] = 99
+        self.config.udocker["stop_timeout_seconds"] = 7
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fake_docker(self, container):
+        tmp_dir = self.tmp
+        class FakeDocker:
+            name = "udocker"
+            def __init__(self, c):
+                self.c = c
+                self.stop_timeout = None
+                self.removed_trees = []
+            def inspect_all_containers(self): return [self.c]
+            def container_name(self, c): return c["Name"].lstrip("/")
+            def docker_root(self): return os.path.join(tmp_dir, "udocker-top")
+            def image_tags(self, img): return [img] if img else []
+            def image_users(self, img): return []
+            def image_exists(self, ref): return False
+            def stop(self, name, timeout=30): self.stop_timeout = timeout
+            def remove_container(self, name): pass
+            def path_size(self, path): return 0
+            def remove_tree_as_root(self, path, protected_roots=()):
+                util.validate_deletable_path(path, protected_roots=protected_roots)
+                self.removed_trees.append(path)
+                shutil.rmtree(path)
+        return FakeDocker(container)
+
+    def test_outside_home_retained_by_default_and_deleted_with_opt_in(self):
+        from modules.cleanup import cleanup_local
+        from modules.volume_manager import MountPlan
+        inst = os.path.join(self.tmp, "env--latest")
+        vol = os.path.join(inst, "volumes", "volume-001")
+        os.makedirs(vol)
+        marker = {
+            "app_owned": True,
+            "container": "env--latest",
+            "instance_dir": inst,
+        }
+        with open(os.path.join(inst, ".docker-drive-instance.json"), "w", encoding="utf-8") as fh:
+            json.dump(marker, fh)
+        container = {
+            "Name": "/env--latest",
+            "Image": "",
+            "State": {"Running": True},
+            "Config": {"Labels": {self.config.label_instance: "env--latest"}},
+            "Mounts": [{"Type": "bind", "Source": vol, "Destination": "/data"}],
+        }
+        plans = [MountPlan(index=1, kind="bind", destination="/data", source=vol,
+                           read_only=False, name="volume-001", archive_rel="binds/volume-001.tar.gz",
+                           restore_rel="binds/volume-001")]
+
+        d1 = self._fake_docker(container)
+        r1 = cleanup_local(
+            self.config, d1, container, plans,
+            committed_image_ref="docker-drive/env:1", committed_image_id="",
+            authorized_bind_paths=set(), allow_outside_home=False,
+        )
+        self.assertEqual(d1.stop_timeout, 7)
+        self.assertTrue(os.path.isdir(inst))
+        self.assertTrue(any("outside ~" in x for x in r1.retained))
+
+        d2 = self._fake_docker(container)
+        r2 = cleanup_local(
+            self.config, d2, container, plans,
+            committed_image_ref="docker-drive/env:1", committed_image_id="",
+            authorized_bind_paths=set(), allow_outside_home=True,
+        )
+        self.assertFalse(os.path.exists(inst))
+        self.assertIn(f"instance directory {os.path.realpath(inst)}", r2.removed)
+
+    def test_remote_root_is_protected_from_bind_and_instance_delete(self):
+        from modules.cleanup import cleanup_local
+        from modules.volume_manager import MountPlan
+        with open(os.path.join(self.drive, ".docker-drive-instance.json"), "w", encoding="utf-8") as fh:
+            json.dump({"app_owned": True, "container": "env--latest", "instance_dir": self.drive}, fh)
+        container = {
+            "Name": "/env--latest",
+            "Image": "",
+            "State": {"Running": False},
+            "Config": {"Labels": {self.config.label_instance: "env--latest"}},
+            "Mounts": [{"Type": "bind", "Source": self.drive, "Destination": "/data"}],
+        }
+        plans = [MountPlan(index=1, kind="bind", destination="/data", source=self.drive,
+                           read_only=False, name="drive", archive_rel="binds/drive.tar.gz",
+                           restore_rel="binds/drive")]
+        d = self._fake_docker(container)
+        r = cleanup_local(
+            self.config, d, container, plans,
+            committed_image_ref="docker-drive/env:1", committed_image_id="",
+            authorized_bind_paths={self.drive}, allow_outside_home=True,
+        )
+        self.assertTrue(os.path.isdir(self.drive))
+        self.assertTrue(r.failures)
+
+
+class TestCLIFlagsAndEarlyValidation(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ddm-cli-")
+        self.drive = os.path.join(self.tmp, "drive")
+        os.makedirs(self.drive)
+        cfg_path = os.path.join(self.tmp, "cfg.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"rclone": {"remote": self.drive, "root": ""}}, fh)
+        self.config = load_config(path_override=cfg_path)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_cli_stop_timeout_zero_and_remote_flag(self):
+        import docker_drive
+        captured = {}
+        def fake_list(args, cfg):
+            captured["remote"] = cfg.remote_root
+            return 0
+        def fake_push(args, cfg):
+            captured["stop_d"] = cfg.docker["stop_timeout_seconds"]
+            captured["stop_u"] = cfg.udocker["stop_timeout_seconds"]
+            captured["prune"] = args.prune_udocker_layers
+            captured["allow_out"] = args.allow_outside_home
+            captured["no_purge"] = args.no_purge_source_image
+            return 0
+        with mock.patch.object(docker_drive, "load_config", side_effect=lambda remote_override=None: load_config(path_override=os.path.join(self.tmp, "cfg.json"), remote_override=remote_override)):
+            parser = docker_drive._parser()
+            args_list = parser.parse_args(["dlist", "--remote", "/tmp/alt-drive"])
+            self.assertEqual(args_list.remote, "/tmp/alt-drive")
+            args_verify = parser.parse_args(["dverify", "e:1", "--remote", "/tmp/alt-drive"])
+            self.assertEqual(args_verify.remote, "/tmp/alt-drive")
+            args_status = parser.parse_args(["dstatus", "--remote", "/tmp/alt-drive"])
+            self.assertEqual(args_status.remote, "/tmp/alt-drive")
+            args_pull = parser.parse_args(["dpull", "e:1", "--no-drop-image", "--remote", "/tmp/alt-drive"])
+            self.assertTrue(args_pull.no_drop_image)
+            with mock.patch.object(parser.parse_args(["dlist"]).func.__globals__["RcloneManager"], "__init__", return_value=None):
+                pass
+            with mock.patch.dict(os.environ, {"DOCKER_DRIVE_CONFIG": os.path.join(self.tmp, "cfg.json")}):
+                args_push = parser.parse_args([
+                    "dpush", "e:1", "--stop-timeout", "0",
+                    "--prune-udocker-layers", "--allow-outside-home", "--no-purge-source-image",
+                ])
+                with mock.patch.object(args_push, "func", fake_push):
+                    with mock.patch.object(docker_drive, "_parser", return_value=mock.Mock(parse_args=lambda _: args_push)):
+                        docker_drive.main(["dpush", "e:1", "--stop-timeout", "0"])
+            self.assertEqual(captured["stop_d"], 0)
+            self.assertEqual(captured["stop_u"], 0)
+            self.assertTrue(captured["prune"])
+            self.assertTrue(captured["allow_out"])
+            self.assertTrue(captured["no_purge"])
+
+    def test_dpull_rejects_udocker_flags_on_docker_and_validates_execmode_early(self):
+        from modules import restore_manager
+        fake_docker_session = SimpleNamespace(name="docker", manager=mock.Mock(), label=lambda: "Docker")
+        args = SimpleNamespace(
+            target="e:1", runtime="docker", execmode="F1", drop_image=False,
+            no_drop_image=False, no_progress=True, lock_timeout=5,
+        )
+        with mock.patch.object(restore_manager.runtime_mod, "detect_runtime", return_value=fake_docker_session):
+            with self.assertRaises(util.UsageError):
+                restore_manager.run_pull(args, self.config)
+        args.execmode = None
+        args.drop_image = True
+        with mock.patch.object(restore_manager.runtime_mod, "detect_runtime", return_value=fake_docker_session):
+            with self.assertRaises(util.UsageError):
+                restore_manager.run_pull(args, self.config)
+
+        from modules.udocker_manager import UdockerManager
+        ud_mgr = UdockerManager(self.config)
+        fake_ud_session = SimpleNamespace(name="udocker", manager=ud_mgr, label=lambda: "uDocker")
+        args_bad = SimpleNamespace(
+            target="e:1", runtime="udocker", execmode="INVALID", drop_image=False,
+            no_drop_image=False, no_progress=True, lock_timeout=5, dry_run=True,
+        )
+        with mock.patch.object(restore_manager.runtime_mod, "detect_runtime", return_value=fake_ud_session):
+            with self.assertRaises(util.UsageError):
+                restore_manager.run_pull(args_bad, self.config)
+
+    def test_dpush_dry_run_does_not_purge_staging_and_docker_rejects_prune(self):
+        from modules import backup_manager
+        fake_docker_session = SimpleNamespace(name="docker", manager=mock.Mock(), label=lambda: "Docker")
+        args_prune = SimpleNamespace(
+            target="e:1", runtime="docker", prune_udocker_layers=True,
+            no_progress=True, lock_timeout=5,
+        )
+        with mock.patch.object(backup_manager.runtime_mod, "detect_runtime", return_value=fake_docker_session):
+            with self.assertRaises(util.UsageError):
+                backup_manager.run_push(args_prune, self.config)
+
+        fake_ud_mgr = mock.Mock()
+        fake_ud_mgr.name = "udocker"
+        fake_ud_mgr.daemon_ok.return_value = None
+        fake_ud_mgr.container_exists.return_value = True
+        src = {
+            "Id": "cid",
+            "Name": "/env1",
+            "Names": ["/env1"],
+            "Image": "debian:bookworm-slim",
+            "State": {"Running": False},
+            "Config": {"Labels": {}, "Image": "debian:bookworm-slim"},
+            "Mounts": [],
+            "SizeRw": 100,
+            "udocker": {"container_dir": self.tmp, "meta": {"architecture": "amd64", "os": "linux"}, "instance": {}},
+        }
+        fake_ud_mgr.inspect_container.return_value = src
+        fake_ud_mgr.inspect_container_with_size.return_value = src
+        fake_ud_mgr.inspect_all_containers.return_value = [src]
+        fake_ud_mgr.container_name.return_value = "env1"
+        fake_ud_mgr.ensure_helper_image.return_value = "/bin/tar"
+        fake_ud_mgr.container_execmode.return_value = "F1"
+        fake_ud_session = SimpleNamespace(name="udocker", manager=fake_ud_mgr, label=lambda: "uDocker")
+        args_dry = SimpleNamespace(
+            target="env1:0.0.1", runtime="udocker", from_container=None, mount=[],
+            keep_local=False, purge_source_image=False, no_purge_source_image=False,
+            prune_udocker_layers=True, zero_leftover=False, allow_outside_home=True,
+            dry_run=True, replace_incomplete=False, delete_binds=False,
+            authorize_bind_delete=[], yes=False, lock_timeout=5, no_progress=True,
+        )
+        out_buf = io.StringIO()
+        with mock.patch.object(backup_manager.runtime_mod, "detect_runtime", return_value=fake_ud_session), \
+             mock.patch("modules.rclone_manager.RcloneManager.purge") as purge_mock, \
+             mock.patch("sys.stdout", out_buf):
+            rc = backup_manager.run_push(args_dry, self.config)
+        self.assertEqual(rc, 0)
+        purge_mock.assert_not_called()
+        out = out_buf.getvalue()
+        self.assertIn("remove_source_image", out)
+        self.assertIn("prune_udocker_layers   : True", out)
+        self.assertIn("allow_outside_home     : True", out)
+        self.assertIn("F1 -> P1", out)
+
+    def test_dpush_from_mismatch_and_execmode_reset_restore(self):
+        from modules import backup_manager
+        other = {
+            "Name": "/other",
+            "Names": ["/other"],
+            "Config": {"Labels": {}},
+            "Mounts": [],
+            "State": {"Running": False},
+        }
+        fake_d = mock.Mock()
+        fake_d.container_exists.return_value = True
+        fake_d.inspect_container.return_value = other
+        fake_d.container_name.return_value = "other"
+        with self.assertRaises(util.ConflictError):
+            backup_manager.select_source(fake_d, self.config, "env1", "other")
+
+        # Verify backup_manager restores execmode on failure after resetting F3 -> P1.
+        src = {
+            "Id": "cid",
+            "Name": "/env1",
+            "Names": ["/env1"],
+            "Image": "img:1",
+            "State": {"Running": True},
+            "Config": {"Labels": {}, "Image": "img:1"},
+            "Mounts": [],
+            "SizeRw": 100,
+            "udocker": {"container_dir": self.tmp, "meta": {"architecture": "amd64", "os": "linux"}, "instance": {"pid": 999999}},
+        }
+        exec_calls = []
+        stop_calls = []
+        start_calls = []
+        pid_queries = []
+        mgr = mock.Mock()
+        mgr.name = "udocker"
+        mgr.daemon_ok.return_value = None
+        mgr.container_exists.return_value = True
+        mgr.inspect_container.return_value = src
+        mgr.inspect_container_with_size.return_value = src
+        mgr.inspect_all_containers.return_value = [src]
+        mgr.container_name.return_value = "env1"
+        mgr.ensure_helper_image.return_value = "/bin/tar"
+        mgr.container_execmode.return_value = "F3"
+        mgr.setup_execmode.side_effect = lambda name, mode=None: exec_calls.append((name, mode)) or mode
+        mgr.running_pids.side_effect = lambda cdir, names=(): pid_queries.append((cdir, list(names))) or []
+        mgr._pid_alive.return_value = False
+        mgr.stop.side_effect = lambda name, timeout=30: stop_calls.append((name, timeout))
+        mgr.start.side_effect = lambda name: start_calls.append(name)
+        mgr.image_producer_command.side_effect = util.AppError("boom")
+        sess = SimpleNamespace(name="udocker", manager=mgr, label=lambda: "uDocker", manifest_block=lambda: {"runtime": "udocker"})
+        args_push = SimpleNamespace(
+            target="env1:0.0.1", runtime="udocker", from_container=None, mount=[],
+            keep_local=False, purge_source_image=False, no_purge_source_image=False,
+            prune_udocker_layers=False, zero_leftover=False, allow_outside_home=False,
+            dry_run=False, replace_incomplete=False, delete_binds=False,
+            authorize_bind_delete=[], yes=False, lock_timeout=5, no_progress=True,
+        )
+        with mock.patch.object(backup_manager.runtime_mod, "detect_runtime", return_value=sess):
+            with self.assertRaises(util.AppError):
+                backup_manager.run_push(args_push, self.config)
+        self.assertEqual(pid_queries, [(self.tmp, ["env1"])])
+        self.assertTrue(stop_calls)
+        self.assertEqual(exec_calls, [("env1", "P1"), ("env1", "F3")])
+        self.assertEqual(start_calls, ["env1"])
+        # Empty _staging dir should also be removed after failure purge.
+        self.assertFalse(os.path.exists(self.config.rclone_path("_staging")))
+
+    def test_install_sh_local_remote_and_uninstall_vs_purge(self):
+        install_sh = os.path.join(BASE, "install.sh")
+        home = os.path.join(self.tmp, "fake-home")
+        dd_home = os.path.join(home, ".local", "share", "docker-drive")
+        bin_dir = os.path.join(home, ".local", "bin")
+        drive_dir = os.path.join(self.tmp, "my-drive")
+        os.makedirs(drive_dir)
+        env = dict(os.environ, HOME=home, DOCKER_DRIVE_HOME=dd_home, DDM_BIN_DIR=bin_dir, DDM_SOURCE_DIR=BASE)
+        p = subprocess.run(
+            ["bash", install_sh, "--no-rclone", "--no-bashrc", "--remote", drive_dir, "--remote-root", "dd"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertNotIn("Set up rclone", p.stdout)
+        with open(os.path.join(dd_home, "config.json"), "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        self.assertEqual(cfg["rclone"]["remote"], drive_dir)
+        self.assertEqual(cfg["rclone"]["root"], "dd")
+
+        # file:// URI must not get trailing ':'.
+        dd_home2 = os.path.join(home, ".local", "share", "dd2")
+        env2 = dict(env, DOCKER_DRIVE_HOME=dd_home2)
+        p2 = subprocess.run(
+            ["bash", install_sh, "--no-rclone", "--no-bashrc", "--remote", "file://" + drive_dir, "--remote-root", "dd"],
+            env=env2, capture_output=True, text=True,
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+        with open(os.path.join(dd_home2, "config.json"), "r", encoding="utf-8") as fh:
+            cfg2 = json.load(fh)
+        self.assertEqual(cfg2["rclone"]["remote"], "file://" + drive_dir)
+
+        # --uninstall keeps config.json; --uninstall --purge removes everything.
+        p3 = subprocess.run(["bash", install_sh, "--uninstall", "--no-bashrc"], env=env, capture_output=True, text=True)
+        self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(dd_home, "config.json")))
+        self.assertFalse(os.path.isfile(os.path.join(dd_home, "docker_drive.py")))
+        p4 = subprocess.run(["bash", install_sh, "--uninstall", "--purge", "--no-bashrc"], env=env, capture_output=True, text=True)
+        self.assertEqual(p4.returncode, 0, p4.stderr + p4.stdout)
+        self.assertFalse(os.path.exists(dd_home))
 
 
 if __name__ == "__main__":

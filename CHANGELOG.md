@@ -1,5 +1,70 @@
 # Changelog
 
+## 2.0.1 (`udocker-drive`) — direct Drive backend, zero-leftover opt-in, portability & hardening
+
+### Added
+
+- Direct local/FUSE Drive filesystem backend alongside optional `rclone`:
+  activated when `rclone.remote`, `--remote`, or `DOCKER_DRIVE_REMOTE_ROOT`
+  starts with `/`, `~`, or `file://` (supports `file://localhost/...` and
+  percent-encoded paths; rejects remote hosts and `..` traversal).
+- Zero-leftover configuration preset (`config.zero-leftover.example.json`),
+  keeping safe conservative defaults in `config.example.json`.
+- Explicit CLI flags:
+  - `dpush`: `--zero-leftover`, `--purge-source-image`,
+    `--no-purge-source-image`, `--prune-udocker-layers`, `--allow-outside-home`,
+    `--remote`;
+  - `dpull`: `--execmode auto|P1|P2|F1|F2|F3|F4`, `--drop-image`,
+    `--no-drop-image`, `--remote`;
+  - `dlist`, `dverify`, `dstatus`: `--remote`.
+- `cleanup.allow_outside_home` config option (default `false`) to explicitly
+  opt in to deleting app-owned restore dirs outside `~` while still blocking
+  protected system roots and `remote_root`.
+- `docs/QUICKSTART.md` and generic reusable agent skill at
+  `skills/docker-drive/SKILL.md`.
+- `uDocker data` vs `tooling` breakdown in `dstatus` and post-cleanup summary.
+
+### Fixed
+
+- `rclone_manager.py`: hardened `purge()` against `..`, top-level roots,
+  paths outside `remote_root`, and trailing-slash symlinks pointing at
+  `remote_root`; added ISO-8601 UTC `ModTime` and broken-symlink resilience to
+  `list_json()`/`stat()`; made local writes/uploads/copies atomic (temp +
+  `fsync` + `os.replace`); restricted `move_file()` copy fallback to `EXDEV`;
+  removed empty `_staging/` after `dpush`.
+- `stream.py`: opened local destination before spawning producers/`gzip` with
+  `{label}` context; guarded `os.write` returning `0` and mid-stream `os.read`
+  `OSError`; added `os.fsync` before close; reported `SpaceError` / actual
+  `OSError` (no misleading `"rclone closed the upload stream early"`); skipped
+  unused `rclone` stderr temp files in local mode.
+- `config.py`: fixed `file://localhost/...`, empty `file://`, non-local
+  `file://host/...`, `/` with empty root, and `rclone.root` `..` traversal.
+- `udocker_manager.py` & `backup_manager.py`: reset `F1`–`F4` containers to
+  `P1` temporarily before archiving `ROOT/` (preventing leaked host-absolute
+  symlinks, patched `ld.so`, and patched ELF interpreters) and restored prior
+  execmode on `--keep-local` or failure; improved `running_pids()` (flagged
+  `python -u maincmd.py`, `ld-linux`/`ROOT/` exec, `FAKECHROOT_BASE` environ)
+  and descendant signaling; fixed nested empty dir pruning in
+  `prune_unused_layers()` with a `<topdir>` lock; honored `was_running`,
+  `inst["pid"]`, and `names`; avoided purging staging during `--dry-run`.
+- `cleanup.py`: reported outside-`~` retention explicitly; added `remote_root`
+  to hard-protected paths (and stopped stripping hard-protected roots during
+  instance deletion); used `config.udocker["stop_timeout_seconds"]` for uDocker.
+- `restore_manager.py`: validated `execmode` early (including `--dry-run`);
+  rejected `--execmode`/`--drop-image` on Docker; honored
+  `cleanup.prune_udocker_layers` when dropping images and printed freed
+  count/bytes; warned explicitly when `:ro` mounts cannot be enforced by uDocker.
+- `docker_drive.py`: fixed `--stop-timeout 0` truthy check and stale epilog.
+- `install.sh`: stopped appending `:` to local/`file://` remotes; skipped
+  `rclone` under `--with-deps --no-rclone` and local remotes; pinned uDocker
+  download URL to `1.3.17`; defaulted `REPO_REF` to `udocker-drive`; made
+  `--uninstall` preserve `config.json`/runtime data while `--purge` deletes
+  everything; fixed local backup path formatting in summary output.
+- Tests & CI: added `gzip` fallback in `tests/test_helpers.py`, closed leaked
+  file handles and subprocess pipes (`-W error::ResourceWarning` clean),
+  installed `pigz` and added direct-backend Docker E2E in CI, and triggered CI
+  on `udocker-drive`.
+
 ## 2.0.0 — runtime-independent backups
 
 ### Added

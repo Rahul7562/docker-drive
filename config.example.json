@@ -36,7 +36,9 @@
   "udocker": {
     "tar_bin": "tar",
     "tar_flags": [],
-    "stop_timeout_seconds": 30
+    "stop_timeout_seconds": 30,
+    "execmode": "auto",
+    "drop_image_after_create": false
   },
   "restore": {
     "port_conflict": "fail",
@@ -44,6 +46,9 @@
   },
   "cleanup": {
     "delete_binds": false,
+    "remove_source_image": false,
+    "prune_udocker_layers": false,
+    "allow_outside_home": false,
     "protected_paths": []
   },
   "verification": {

@@ -65,6 +65,163 @@ class UdockerManager:
         self.cli = UdockerCLI(config)
         self._topdir: Optional[str] = None
         self._version: str = ""
+        self._ptrace_ok: Optional[bool] = None
+
+    # ------------------------------------------------------------ execmode
+    VALID_EXECMODES = ("P1", "P2", "F1", "F2", "F3", "F4")
+
+    def ptrace_allowed(self) -> bool:
+        """Return True if a child process can invoke ptrace(PTRACE_TRACEME)."""
+        if self._ptrace_ok is not None:
+            return self._ptrace_ok
+        probe = (
+            "import ctypes, os, sys; "
+            "libc = ctypes.CDLL('libc.so.6', use_errno=True); "
+            "r = libc.ptrace(0, 0, 0, 0); "
+            "sys.exit(0 if r == 0 else 1)"
+        )
+        try:
+            p = subprocess.run([sys.executable, "-c", probe],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10)
+            self._ptrace_ok = (p.returncode == 0)
+        except Exception:
+            self._ptrace_ok = False
+        return self._ptrace_ok
+
+    def resolve_execmode(self, configured: Optional[str] = None) -> str:
+        raw = str(configured if configured is not None
+                  else (self.config.udocker.get("execmode") or "auto")).strip()
+        if not raw or raw.lower() == "auto":
+            return "P1" if self.ptrace_allowed() else "F1"
+        mode = raw.upper()
+        if mode not in self.VALID_EXECMODES:
+            raise util.UsageError(
+                f"invalid uDocker execmode {raw!r}",
+                "Use one of: auto, P1, P2, F1, F2, F3, F4.",
+            )
+        return mode
+
+    def container_execmode(self, container_dir: str) -> str:
+        """Read the explicitly configured execmode from ``<container_dir>/execmode``."""
+        if not container_dir:
+            return ""
+        path = os.path.join(container_dir, "execmode")
+        if not os.path.isfile(path):
+            return ""
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read().strip().upper()
+        except OSError:
+            return ""
+
+    def has_host_prefixed_symlinks(self, container_dir: str) -> bool:
+        """Return True if any symlink under ``ROOT/`` points at ``<container_dir>/ROOT``."""
+        real_dir = os.path.realpath(container_dir)
+        real_root = os.path.join(real_dir, "ROOT")
+        if not os.path.isdir(real_root):
+            return False
+        for dirpath, dirnames, filenames in os.walk(real_root):
+            for entry in list(filenames) + list(dirnames):
+                full = os.path.join(dirpath, entry)
+                if not os.path.islink(full):
+                    continue
+                try:
+                    target = os.readlink(full)
+                except OSError:
+                    continue
+                if target == real_root or target.startswith(real_root + os.sep):
+                    return True
+        return False
+
+    def setup_execmode(self, name: str, mode: Optional[str] = None) -> str:
+        """Apply an execution mode to a container via ``udocker setup``."""
+        chosen = self.resolve_execmode(mode)
+        p = self._run(["setup", f"--execmode={chosen}", name], check=False, timeout=120)
+        if p.returncode != 0:
+            detail = (p.stderr or b"").decode(errors="replace").strip()
+            raise util.AppError(
+                f"udocker setup --execmode={chosen} failed for {name}"
+                + (f":\n{detail[-2000:]}" if detail else "")
+            )
+        return chosen
+
+    # ------------------------------------------------------------- storage
+    def repo_usage_bytes(self) -> dict[str, int]:
+        """Return byte breakdown of uDocker data vs fixed engine tooling."""
+        top = self.topdir()
+        containers = self._dir_size(os.path.join(top, "containers"))
+        layers = self._dir_size(os.path.join(top, "layers"))
+        repos = self._dir_size(os.path.join(top, "repos"))
+        tooling = (
+            self._dir_size(os.path.join(top, "bin"))
+            + self._dir_size(os.path.join(top, "lib"))
+            + self._dir_size(os.path.join(top, "doc"))
+        )
+        return {
+            "containers": containers,
+            "layers": layers,
+            "repos": repos,
+            "data_total": containers + layers + repos,
+            "tooling": tooling,
+            "total": containers + layers + repos + tooling,
+        }
+
+    def prune_unused_layers(self) -> tuple[int, int]:
+        """Delete unreferenced layer blobs in ``<topdir>/layers`` and empty repo dirs.
+
+        A layer is treated as referenced if any symlink under ``<topdir>/repos``
+        resolves to it OR its basename appears inside any entry name in ``repos``.
+        Serializes concurrent docker-drive prunes with a lock file in ``<topdir>``
+        (note: external ``udocker`` CLI commands do not take this lock).
+        Returns ``(removed_count, removed_bytes)``.
+        """
+        top = self.topdir()
+        if not os.path.isdir(top):
+            return 0, 0
+        lock_path = os.path.join(top, ".docker-drive-repo.lock")
+        with util.FileLock(lock_path, timeout=60):
+            layers_dir = os.path.join(top, "layers")
+            repos_dir = os.path.join(top, "repos")
+            referenced_paths: set[str] = set()
+            referenced_names: set[str] = set()
+            if os.path.isdir(repos_dir):
+                for dirpath, dirnames, filenames in os.walk(repos_dir):
+                    for entry in list(filenames) + list(dirnames):
+                        full = os.path.join(dirpath, entry)
+                        if os.path.islink(full):
+                            with util.suppress(OSError):
+                                referenced_paths.add(os.path.realpath(full))
+                        if entry.startswith("sha256:"):
+                            referenced_names.add(entry)
+            removed_count = 0
+            removed_bytes = 0
+            if os.path.isdir(layers_dir):
+                for entry in os.listdir(layers_dir):
+                    full = os.path.join(layers_dir, entry)
+                    real = os.path.realpath(full)
+                    if real in referenced_paths or entry in referenced_names:
+                        continue
+                    if os.path.isdir(full) and not os.path.islink(full):
+                        continue
+                    try:
+                        size = os.lstat(full).st_size
+                        os.unlink(full)
+                        removed_count += 1
+                        removed_bytes += size
+                    except OSError:
+                        pass
+            if os.path.isdir(repos_dir):
+                for dirpath, _dirnames, _filenames in os.walk(repos_dir, topdown=False):
+                    if dirpath == repos_dir:
+                        continue
+                    try:
+                        # Check live directory contents because os.walk keeps stale dirnames.
+                        if not os.listdir(dirpath):
+                            os.rmdir(dirpath)
+                    except OSError:
+                        pass
+            return removed_count, removed_bytes
 
     # ------------------------------------------------------------------ basics
     def runtime_label(self) -> str:
@@ -292,20 +449,25 @@ class UdockerManager:
         # (its options are not stored by uDocker) so a failed dpush can restore
         # the same process instead of guessing.
         if not inst.get("run_argv"):
-            for pid in pids:
+            for pid in sorted(pids):
                 argv = self._read_cmdline(pid)
-                if "run" in argv:
+                if self._is_udocker_launcher(argv) and "run" in argv:
                     inst["run_argv"] = argv[argv.index("run"):]
                     break
-        for pid in sorted(pids):
+        target_pids = set(pids)
+        for pid in list(pids):
+            target_pids.update(self._descendant_pids(pid))
+        protected_pids = self._ancestor_pids(os.getpid()) | {os.getpid()}
+        target_pids -= protected_pids
+        for pid in sorted(target_pids):
             self._signal_pid(pid, signal.SIGTERM)
-        deadline = time.monotonic() + max(1, int(timeout))
+        deadline = time.monotonic() + max(0, int(timeout))
         while time.monotonic() < deadline:
-            alive = [pid for pid in pids if self._pid_alive(pid)]
+            alive = [pid for pid in target_pids if self._pid_alive(pid)]
             if not alive:
                 break
             time.sleep(0.2)
-        for pid in pids:
+        for pid in sorted(target_pids):
             if self._pid_alive(pid):
                 self._signal_pid(pid, signal.SIGKILL)
         inst.pop("pid", None)
@@ -323,6 +485,81 @@ class UdockerManager:
         except OSError:
             return []
         return [part for part in data.decode(errors="replace").split("\x00") if part]
+
+    @staticmethod
+    def _read_environ(pid: int) -> list[bytes]:
+        try:
+            with open(f"/proc/{int(pid)}/environ", "rb") as fh:
+                data = fh.read()
+        except OSError:
+            return []
+        return [part for part in data.split(b"\x00") if part]
+
+    @staticmethod
+    def _read_ppid(pid: int) -> Optional[int]:
+        try:
+            with open(f"/proc/{int(pid)}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                stat_text = fh.read()
+            end = stat_text.rfind(")")
+            if end == -1:
+                return None
+            fields = stat_text[end + 2:].split()
+            return int(fields[1]) if len(fields) >= 2 else None
+        except (OSError, ValueError):
+            return None
+
+    @classmethod
+    def _ancestor_pids(cls, pid: int) -> set[int]:
+        out: set[int] = set()
+        cur = cls._read_ppid(pid)
+        seen: set[int] = {pid}
+        while cur and cur > 1 and cur not in seen:
+            seen.add(cur)
+            out.add(cur)
+            cur = cls._read_ppid(cur)
+        return out
+
+    @classmethod
+    def _descendant_pids(cls, root_pid: int) -> set[int]:
+        if not os.path.isdir("/proc"):
+            return set()
+        children: dict[int, list[int]] = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            ppid = cls._read_ppid(pid)
+            if ppid is not None:
+                children.setdefault(ppid, []).append(pid)
+        found: set[int] = set()
+        stack = list(children.get(root_pid, ()))
+        while stack:
+            cur = stack.pop()
+            if cur in found or cur == root_pid:
+                continue
+            found.add(cur)
+            stack.extend(children.get(cur, ()))
+        return found
+
+    @staticmethod
+    def _is_udocker_launcher(argv: list[str]) -> bool:
+        if not argv:
+            return False
+        exe = os.path.basename(argv[0])
+        if exe in ("udocker", "maincmd.py") or exe.startswith("proot"):
+            return True
+        if exe.startswith("python"):
+            for arg in argv[1:6]:
+                base = os.path.basename(arg)
+                if base in ("udocker", "maincmd.py"):
+                    return True
+        return False
+
+    @staticmethod
+    def _is_root_exec(argv: list[str], root_prefix: str) -> bool:
+        if not argv:
+            return False
+        return argv[0] == root_prefix or argv[0].startswith(root_prefix + os.sep)
 
     @staticmethod
     def _pid_alive(pid: int) -> bool:
@@ -379,34 +616,53 @@ class UdockerManager:
         self._last_pid = proc.pid
 
     def running_pids(self, container_dir: str, names: Iterable[str] = ()) -> list[int]:
-        """Find proot/udocker processes bound to this container.
+        """Find proot/udocker/fakechroot processes bound to this container.
 
-        Matches both the container directory (proot ``-r .../ROOT``) and the
-        exact alias tokens (the udocker python launcher does not include the
-        directory in its command line).
+        Matches:
+        - udocker/maincmd.py launchers (including flagged ``python3 -u maincmd.py``)
+          by container directory or exact alias tokens;
+        - proot processes referencing ``<container_dir>/ROOT``;
+        - fakechroot loader/binary processes executing from ``<container_dir>/ROOT/``
+          or carrying ``FAKECHROOT_BASE=<container_dir>/ROOT`` in ``/proc/<pid>/environ``.
         """
         if not container_dir:
             return []
         real = os.path.realpath(container_dir)
+        root_prefix = real + "/ROOT"
+        fakechroot_marker = f"FAKECHROOT_BASE={root_prefix}".encode()
         wanted = {str(n) for n in names if n}
         pids: list[int] = []
+        self_pid = os.getpid()
         if not os.path.isdir("/proc"):
             return pids
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
                 continue
             pid = int(entry)
+            if pid == self_pid:
+                continue
             argv = self._read_cmdline(pid)
             if not argv:
                 continue
-            joined = "\x00".join(argv)
-            by_path = real in joined or (real + "/ROOT") in joined
-            by_name = bool(wanted and wanted.intersection(argv))
-            if not (by_path or by_name):
+            if any("image_archive.py" in a for a in argv):
                 continue
-            is_udocker = any(("udocker" in a) or ("maincmd.py" in a)
-                             or ("proot" in os.path.basename(a)) for a in argv[:2])
-            if is_udocker and pid != os.getpid():
+            is_launcher = self._is_udocker_launcher(argv)
+            is_root_bin = self._is_root_exec(argv, root_prefix)
+            matched = False
+            if is_launcher:
+                by_path = any(
+                    a == real or a.startswith(real + os.sep)
+                    for a in argv
+                )
+                by_name = bool(wanted and wanted.intersection(argv))
+                matched = by_path or by_name
+            elif is_root_bin:
+                matched = True
+            else:
+                env_entries = self._read_environ(pid)
+                if fakechroot_marker in env_entries:
+                    matched = True
+            if matched:
                 pids.append(pid)
         return sorted(set(pids))
 
@@ -590,7 +846,13 @@ class UdockerManager:
         return p.stdout.decode(errors="replace").strip().splitlines()[-1].strip() if p.stdout else name
 
     def build_run_argv(self, instance: str, spec: dict[str, Any]) -> list[str]:
-        # uDocker's option parser only accepts the "--opt=value" form.
+        """Build ``udocker run`` argv.
+
+        uDocker's option parser requires ``--opt=value`` form. Note that uDocker
+        1.3.x has no read-only bind flag (``Uvolume.split`` splits on the first
+        ``:`` only), so ``read_only`` mounts are passed as ``src:dst`` and
+        callers must warn the user explicitly.
+        """
         argv = ["run", "--nobanner"]
         user = str(spec.get("user") or "")
         workdir = str(spec.get("workdir") or "")

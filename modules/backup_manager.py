@@ -24,7 +24,7 @@ from . import runtime as runtime_mod
 from . import stream
 from .version_manager import CloudStore, build_checksums, parse_target
 from .volume_manager import MountPlan, analyze_mounts, find_instance_root, load_instance_meta
-from .cleanup import cleanup_local
+from .cleanup import cleanup_local, plan_cleanup
 
 
 def image_ref_for(config, env: str, tag: str) -> str:
@@ -176,6 +176,7 @@ def _container_config(c: dict[str, Any], docker: Any, plans: list[MountPlan],
             "name": docker.container_name(c),
             "created": c.get("Created"),
             "platform": c.get("Platform"),
+            "execmode": manifest_extra.get("source_execmode") or None,
             "state": {k: (c.get("State") or {}).get(k) for k in ("Status", "Running", "ExitCode", "StartedAt", "FinishedAt")},
         },
         "image": {
@@ -301,11 +302,15 @@ def run_push(args, config) -> int:
     image_ref = image_ref_for(config, env, tag)
     run_id = cloud.new_run_id()
     staging_remote = cloud.staging_path(env, tag, run_id)
+    staging_created = False
+    is_dry_run = bool(getattr(args, "dry_run", False))
     progress = (bool(config.ui.get("progress", True)) and not getattr(args, "no_progress", False)
                 and util.is_tty())
     source: Optional[dict[str, Any]] = None
     was_running = False
     stopped = False
+    source_execmode = ""
+    reset_execmode = ""
     committed_id: Optional[str] = None
     committed_info: Optional[dict[str, Any]] = None
     published = False
@@ -313,6 +318,30 @@ def run_push(args, config) -> int:
     local_manifest_bytes = b""
     local_checksums_bytes = b""
     image_manifest: dict[str, Any] = {}
+
+    if runtime_name == "docker" and getattr(args, "prune_udocker_layers", False):
+        raise util.UsageError(
+            "--prune-udocker-layers is only supported with --runtime udocker",
+            "Remove --prune-udocker-layers when pushing from Docker.",
+        )
+
+    remove_src = (
+        bool(
+            getattr(args, "zero_leftover", False)
+            or getattr(args, "purge_source_image", False)
+            or config.cleanup.get("remove_source_image", False)
+        )
+        and not bool(getattr(args, "no_purge_source_image", False))
+    )
+    prune_layers = bool(
+        getattr(args, "zero_leftover", False)
+        or getattr(args, "prune_udocker_layers", False)
+        or config.cleanup.get("prune_udocker_layers", False)
+    )
+    allow_outside_home = bool(
+        getattr(args, "allow_outside_home", False)
+        or config.cleanup.get("allow_outside_home", False)
+    )
 
     with util.FileLock(config.lock_path(env), timeout=float(getattr(args, "lock_timeout", 60))):
         run_tmp = os.path.join(config.tmp_dir, run_id)
@@ -356,7 +385,7 @@ def run_push(args, config) -> int:
             # [2/8]
             util.print_step(2, 8, "Validating runtime, Google Drive and version")
             platform, architecture, os_name = _platform_for(docker, source)
-            if getattr(args, "dry_run", False):
+            if is_dry_run:
                 cloud_ok = rclone.stat(config.remote_root) is not None
                 if not cloud_ok:
                     raise util.AppError(f"remote directory does not exist: {config.remote_root}")
@@ -372,6 +401,7 @@ def run_push(args, config) -> int:
                     cloud.purge_incomplete(env, tag)
                 else:
                     cloud.check_publish_conflict(env, tag)
+                staging_created = True
                 rclone.mkdir(staging_remote)
                 for sub in ("volumes", "binds"):
                     if any(p.archive_rel.startswith(sub + "/") for p in plans):
@@ -382,7 +412,7 @@ def run_push(args, config) -> int:
                 raise util.SpaceError(f"not enough free space for temporary metadata: {util.format_bytes(free_tmp)} available")
             print(f"  Target      : {config.remote_root}/{env}/{tag}")
             print(f"  Image ref   : {image_ref}")
-            if getattr(args, "dry_run", False):
+            if is_dry_run:
                 print("\nDRY RUN — no container, image, volume or remote object will be modified.\n")
                 print("Planned backup components:")
                 image_hint = (f"{util.format_bytes(int(source.get('SizeRw') or 0))} (root filesystem)"
@@ -390,6 +420,14 @@ def run_push(args, config) -> int:
                 print(f"  image.tar.gz            {image_hint}")
                 for p in plans:
                     print(f"  {p.archive_rel:<24} {p.destination} ({p.kind}{', read-only' if p.read_only else ''})")
+                if runtime_name == "udocker" and hasattr(docker, "container_execmode"):
+                    cdir = (source.get("udocker") or {}).get("container_dir", "")
+                    cur_xm = docker.container_execmode(cdir)
+                    if cur_xm.startswith("F"):
+                        print(f"\nExecmode portability:\n  Would reset {source_name} {cur_xm} -> P1 before archiving"
+                              + (" and restore afterward (--keep-local)." if getattr(args, "keep_local", False) else "."))
+                    elif cur_xm.startswith(("R", "S")):
+                        print(f"\nExecmode warning:\n  {source_name} uses {cur_xm}; not automatically reset to P1.")
                 print("\nExternal bind cleanup:")
                 for p in plans:
                     if p.kind == "bind":
@@ -400,6 +438,19 @@ def run_push(args, config) -> int:
                         else:
                             mode = "retain (default)"
                         print(f"  {p.source} [{mode}]")
+                print("\nPlanned local cleanup:")
+                if getattr(args, "keep_local", False):
+                    print("  keep-local enabled: container, images, layers and instance directory retained.")
+                else:
+                    cleanup_plan = plan_cleanup(config, docker, source, plans, allow_outside_home=allow_outside_home)
+                    if cleanup_plan.get("instance_root"):
+                        print(f"  instance dir           : delete {cleanup_plan['instance_root']}")
+                    elif cleanup_plan.get("instance_retained_reason"):
+                        print(f"  instance dir           : RETAIN — {cleanup_plan['instance_retained_reason']}")
+                    print(f"  remove_source_image    : {remove_src}")
+                    if runtime_name == "udocker":
+                        print(f"  prune_udocker_layers   : {prune_layers}")
+                    print(f"  allow_outside_home     : {allow_outside_home}")
                 print("\nWould publish latest only after all components verify.")
                 return util.EXIT_OK
 
@@ -421,13 +472,40 @@ def run_push(args, config) -> int:
                     raise
             else:
                 util.print_step(3, 8, "Stopping container processes")
-                pids = docker.running_pids(source.get("udocker", {}).get("container_dir", ""))
-                if pids:
+                udocker_info = source.get("udocker") or {}
+                cdir = udocker_info.get("container_dir", "")
+                names = [n.lstrip("/") for n in (source.get("Names") or [source_name]) if n]
+                pids = set(docker.running_pids(cdir, names))
+                recorded_pid = (udocker_info.get("instance") or {}).get("pid")
+                if recorded_pid:
+                    with util.suppress(TypeError, ValueError):
+                        if docker._pid_alive(int(recorded_pid)):
+                            pids.add(int(recorded_pid))
+                if was_running or pids:
                     docker.stop(source_name, timeout=int(config.udocker.get("stop_timeout_seconds", 30)))
                     stopped = True
-                    print(f"  Stopped {source_name} (pid {', '.join(str(p) for p in pids)})")
+                    pid_text = ", ".join(str(p) for p in sorted(pids)) if pids else "recorded process"
+                    print(f"  Stopped {source_name} (pid {pid_text})")
                 else:
                     print("  No running process detected for this container")
+                if hasattr(docker, "container_execmode"):
+                    source_execmode = docker.container_execmode(cdir)
+                    if source_execmode.startswith("F"):
+                        print(f"  Execmode    : {source_execmode} -> P1 temporarily for portable archive")
+                        try:
+                            docker.setup_execmode(source_name, mode="P1")
+                            reset_execmode = source_execmode
+                        except util.AppError:
+                            if (
+                                source_execmode == "F1"
+                                and hasattr(docker, "has_host_prefixed_symlinks")
+                                and not docker.has_host_prefixed_symlinks(cdir)
+                            ):
+                                print("  Execmode    : F1 has no host-prefixed symlinks; archive is already portable")
+                            else:
+                                raise
+                    elif source_execmode.startswith(("R", "S")):
+                        print(f"  Warning     : {source_name} uses execmode {source_execmode}; not automatically reset to P1")
 
             # [4/8]
             util.print_step(4, 8, "Streaming image to Google Drive")
@@ -484,6 +562,7 @@ def run_push(args, config) -> int:
                     "config_sha256": arch_meta.get("config_sha256"),
                     "config_fingerprint": arch_meta.get("config_fingerprint"),
                     "runtime": "udocker",
+                    "source_execmode": source_execmode or None,
                     "excluded_runtime_paths": list(getattr(docker, "EXCLUDED_RUNTIME_PATHS", ())),
                 }
                 print(f"  Image layer : {str(arch_meta.get('layer_sha256'))[:19]} "
@@ -531,6 +610,7 @@ def run_push(args, config) -> int:
                     "architecture": architecture,
                     "os": os_name,
                     "runtime_label": session.label(),
+                    "source_execmode": source_execmode or None,
                 },
             )
             cfg_obj["runtime"]["detected"] = session.manifest_block()
@@ -557,6 +637,7 @@ def run_push(args, config) -> int:
                     "original_image_id": source.get("Image"),
                     "original_image_ref": (source.get("Config") or {}).get("Image"),
                     "was_running": was_running,
+                    "execmode": source_execmode or None,
                     "writable_layer_bytes": int(source.get("SizeRw") or 0),
                 },
                 "image": image_manifest,
@@ -651,6 +732,10 @@ def run_push(args, config) -> int:
             # [8/8]
             util.print_step(8, 8, "Cleaning up local resources")
             if getattr(args, "keep_local", False):
+                if reset_execmode and hasattr(docker, "setup_execmode"):
+                    docker.setup_execmode(source_name, mode=reset_execmode)
+                    print(f"  Restored    : execmode {reset_execmode}")
+                    reset_execmode = ""
                 if stopped and was_running:
                     docker.start(source_name)
                 print("  Kept local container and data (--keep-local)")
@@ -662,6 +747,9 @@ def run_push(args, config) -> int:
                     committed_image_ref=image_ref,
                     committed_image_id=committed_id or "",
                     authorized_bind_paths=authorized,
+                    remove_source_image=remove_src,
+                    prune_udocker_layers=prune_layers,
+                    allow_outside_home=allow_outside_home,
                 )
                 cleanup_done = True
                 if cleanup_result.failures:
@@ -689,6 +777,8 @@ def run_push(args, config) -> int:
             util.print_kv("Uploaded", util.format_bytes(sum(int(a["size"]) for a in artifacts)))
             util.print_kv("Elapsed", util.format_duration(elapsed))
             if cleanup_result is not None:
+                if cleanup_result.leftover_summary:
+                    util.print_kv("Repo left", cleanup_result.leftover_summary)
                 util.print_kv("Free space", f"{util.format_bytes(cleanup_result.free_before)} -> "
                               f"{util.format_bytes(cleanup_result.free_after)}")
                 util.print_kv("Reclaimed", util.format_bytes(cleanup_result.reclaimed)
@@ -700,13 +790,17 @@ def run_push(args, config) -> int:
         except BaseException as exc:
             # Never delete source data on failure. Remove only staging/temp and the
             # derived committed image; restore the source to its prior running state.
-            if not published and not getattr(args, "dry_run", False):
+            if not published and staging_created:
                 with util.suppress(Exception):
                     rclone.purge(staging_remote)
+            if not published and not is_dry_run:
                 if committed_id and not cleanup_done:
                     with util.suppress(Exception):
                         if not docker.image_users(committed_id):
                             docker.remove_image(image_ref)
+            if reset_execmode and source is not None and not cleanup_done and hasattr(docker, "setup_execmode"):
+                with util.suppress(Exception):
+                    docker.setup_execmode(docker.container_name(source), mode=reset_execmode)
             if stopped and was_running and source is not None and not cleanup_done:
                 with util.suppress(Exception):
                     docker.start(docker.container_name(source))
@@ -717,5 +811,8 @@ def run_push(args, config) -> int:
             raise
         finally:
             shutil.rmtree(run_tmp, ignore_errors=True)
-            with util.suppress(Exception):
-                rclone.purge(staging_remote)
+            if staging_created:
+                with util.suppress(Exception):
+                    rclone.purge(staging_remote)
+                with util.suppress(Exception):
+                    rclone.remove_empty_dir(config.rclone_path("_staging"))

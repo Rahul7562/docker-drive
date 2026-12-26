@@ -612,7 +612,12 @@ def _cleanup_failed_restore(config, docker, *, instance_dir: str, container: Opt
             failures.append(f"image: {exc}")
     if instance_dir and os.path.exists(instance_dir):
         try:
-            docker.remove_tree_as_root(instance_dir, protected_roots=[os.getcwd(), os.path.expanduser("~"), config.data_home])
+            remote_root = getattr(config, "remote_root", "") or ""
+            protected = [
+                os.getcwd(), os.path.expanduser("~"), config.data_home,
+                remote_root if os.path.isabs(remote_root) else "",
+            ]
+            docker.remove_tree_as_root(instance_dir, protected_roots=protected)
         except Exception as exc:
             failures.append(f"instance directory: {exc}")
     return failures
@@ -624,6 +629,30 @@ def run_pull(args, config) -> int:
     session = runtime_mod.detect_runtime(config, preference=getattr(args, "runtime", None))
     docker = session.manager
     runtime_name = session.name
+    execmode_arg = getattr(args, "execmode", None)
+    drop_image_arg = bool(getattr(args, "drop_image", False))
+    no_drop_image_arg = bool(getattr(args, "no_drop_image", False))
+    if runtime_name == "docker":
+        if execmode_arg is not None:
+            raise util.UsageError(
+                "--execmode is only supported with --runtime udocker",
+                "Remove --execmode when restoring with Docker.",
+            )
+        if drop_image_arg:
+            raise util.UsageError(
+                "--drop-image is only supported with --runtime udocker",
+                "Remove --drop-image when restoring with Docker.",
+            )
+        execmode_pref: Optional[str] = None
+        chosen_execmode_preview: Optional[str] = None
+        drop_image_effective = False
+    else:
+        execmode_pref = execmode_arg or str(config.udocker.get("execmode") or "auto")
+        chosen_execmode_preview = docker.resolve_execmode(execmode_pref)
+        drop_image_effective = (
+            (drop_image_arg or bool(config.udocker.get("drop_image_after_create", False)))
+            and not no_drop_image_arg
+        )
     rclone = RcloneManager(config)
     cloud = CloudStore(rclone)
     progress = (bool(config.ui.get("progress", True)) and not getattr(args, "no_progress", False)
@@ -706,6 +735,9 @@ def run_pull(args, config) -> int:
                     print("  uDocker limitations (will be reported as NOT restored):")
                     for item in limitations:
                         print(f"    - {item}")
+                if ccfg_cfg.get("_mount_readonly"):
+                    print("  Warning     : uDocker has no read-only bind flag; these mounts will be read-write: "
+                          + ", ".join(ccfg_cfg["_mount_readonly"]))
             if warnings:
                 for w in warnings:
                     print(f"  Warning     : {w}")
@@ -779,9 +811,13 @@ def run_pull(args, config) -> int:
                             hint,
                         )
                     print(f"  Replacing   : interrupted restore directory {instance_dir}")
+                    remote_root = getattr(config, "remote_root", "") or ""
                     docker.remove_tree_as_root(
                         instance_dir,
-                        protected_roots=[cwd, os.path.expanduser("~"), config.data_home],
+                        protected_roots=[
+                            cwd, os.path.expanduser("~"), config.data_home,
+                            remote_root if os.path.isabs(remote_root) else "",
+                        ],
                     )
                 else:
                     hint = ("A previous dpull was interrupted; re-run with --replace-incomplete "
@@ -809,6 +845,11 @@ def run_pull(args, config) -> int:
                   f"{util.format_bytes(free_storage)} free for {runtime_name})")
             if mappings:
                 print("  Ports       : " + ", ".join(_port_arg(m) for m in mappings))
+            home_real = os.path.realpath(os.path.expanduser("~"))
+            allow_outside = bool((getattr(config, "cleanup", None) or {}).get("allow_outside_home", False))
+            if not util.path_is_within(os.path.realpath(instance_dir), home_real) and not allow_outside:
+                print(f"  Note        : {instance_dir} is outside ~; future dpush will retain it "
+                      "unless --allow-outside-home or cleanup.allow_outside_home=true is set.")
 
             if getattr(args, "dry_run", False):
                 print("\nDRY RUN — no image, volume, network, container or directory will be created.\n")
@@ -822,6 +863,9 @@ def run_pull(args, config) -> int:
                     else:
                         print(f"  bind   {m['destination']:<28} -> {os.path.join(instance_dir, m['restore_path'])}")
                 print(f"  image  {image_ref} -> {runtime_name} storage")
+                if runtime_name == "udocker":
+                    print(f"  execmode {chosen_execmode_preview} (requested: {execmode_pref})")
+                    print(f"  drop_image {drop_image_effective}")
                 if runtime_name == "docker":
                     print(f"  network {network}")
                 print("\nAll artifacts would be SHA-256 verified while streaming.")
@@ -1001,6 +1045,9 @@ def run_pull(args, config) -> int:
                 container_dir = docker.cli.container_dir(container)
                 if not container_dir:
                     raise util.AppError(f"uDocker container was not created correctly: {container}")
+                chosen_execmode = docker.setup_execmode(container, mode=execmode_pref)
+                print(f"  Execmode    : {chosen_execmode}")
+                drop_image = drop_image_effective
                 run_argv = docker.build_run_argv(container, run_spec)
                 instance_meta = {
                     "schema_version": util.SCHEMA_VERSION,
@@ -1015,6 +1062,7 @@ def run_pull(args, config) -> int:
                     "container_dir": container_dir,
                     "instance_dir": instance_dir,
                     "image": image_ref,
+                    "execmode": chosen_execmode,
                     "manifest_sha256": complete.get("manifest_sha256"),
                     "created_at": marker["created_at"],
                     "volumes": volumes,
@@ -1039,6 +1087,28 @@ def run_pull(args, config) -> int:
                 launcher = _udocker_launcher(container, docker.cli.base(), run_argv)
                 util.atomic_write_bytes(os.path.join(instance_dir, "start.sh"), launcher.encode(), mode=0o700)
                 print(f"  Created     : {container} (uDocker container {str(container_id)[:12]})")
+                if drop_image:
+                    other_users = [
+                        u for u in docker.image_users(image_ref)
+                        if u not in (container, container_id)
+                    ]
+                    if not other_users and docker.image_exists(image_ref):
+                        docker.remove_image(image_ref)
+                        loaded_image = False
+                        prune_layers = bool((getattr(config, "cleanup", None) or {}).get("prune_udocker_layers", False))
+                        if prune_layers and hasattr(docker, "prune_unused_layers"):
+                            n_layers, b_layers = docker.prune_unused_layers()
+                            print(
+                                f"  Dropped     : {image_ref} "
+                                f"(pruned {n_layers} orphaned layer(s), {util.format_bytes(b_layers)}; ROOT/ kept)"
+                            )
+                        else:
+                            print(
+                                f"  Dropped     : {image_ref} "
+                                "(ROOT/ kept; set cleanup.prune_udocker_layers=true to also prune orphaned layers)"
+                            )
+                    elif other_users:
+                        print(f"  Kept image  : {image_ref} (used by: {', '.join(other_users)})")
                 if bool(config.runtime.get("udocker_start_on_restore", True)):
                     docker.start(container)
                     time.sleep(2)

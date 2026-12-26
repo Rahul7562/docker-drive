@@ -33,7 +33,8 @@ Examples:
 Runtime:       Docker is used when operational, otherwise uDocker (auto-detected).
                Force one with --runtime docker|udocker or DOCKER_DRIVE_RUNTIME.
 Configuration: ~/.local/share/docker-drive/config.json
-Remote:        resolved from config.json (default googledrive:gdrive/Docker-Images)
+Remote:        resolved from config.json or --remote (rclone remote e.g. gdrive:Docker-Images,
+               or direct local/FUSE Drive path e.g. /path/to/MyDrive/docker-drive)
 """
 
 
@@ -58,6 +59,18 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--mount", action="append", metavar="HOST:CONTAINER[:ro]", default=[],
                    help="uDocker only: explicitly include a bind mount (uDocker does not track mounts)")
     p.add_argument("--keep-local", action="store_true", help="do not remove the source container, image, volumes or bind data")
+    p.add_argument("--purge-source-image", action="store_true",
+                   help="also remove unused non-docker-drive/* base image tags after verified upload")
+    p.add_argument("--no-purge-source-image", action="store_true",
+                   help="keep non-docker-drive/* base image tags even if config enables cleanup.remove_source_image")
+    p.add_argument("--prune-udocker-layers", action="store_true",
+                   help="uDocker only: prune orphaned layers and empty repo dirs after verified upload")
+    p.add_argument("--zero-leftover", action="store_true",
+                   help="storage-saver cleanup: remove unused source image tags and prune orphaned uDocker layers")
+    p.add_argument("--allow-outside-home", action="store_true",
+                   help="allow removing an app-owned restore instance directory located outside ~ (protected roots stay blocked)")
+    p.add_argument("--remote", metavar="REMOTE_OR_PATH", default=None,
+                   help="override configured rclone remote or local/FUSE Drive path for this command")
     p.add_argument("--dry-run", action="store_true", help="inspect and print the plan; make no changes")
     p.add_argument("--replace-incomplete", action="store_true",
                    help="purge an existing INCOMPLETE version directory (never a published version)")
@@ -93,6 +106,14 @@ def _parser() -> argparse.ArgumentParser:
                    help="replace a local restore directory left by an interrupted dpull")
     p.add_argument("--runtime", choices=("auto", "docker", "udocker"), default=None,
                    help="force a container runtime for this command (default: auto-detect)")
+    p.add_argument("--execmode", choices=("auto", "P1", "P2", "F1", "F2", "F3", "F4"), default=None,
+                   help="uDocker only: execution mode to configure after container creation (default: config/auto)")
+    p.add_argument("--drop-image", action="store_true",
+                   help="uDocker only: remove loaded image tag after container ROOT/ is extracted (prunes orphans if cleanup.prune_udocker_layers is true)")
+    p.add_argument("--no-drop-image", action="store_true",
+                   help="uDocker only: keep loaded image tag even if config enables udocker.drop_image_after_create")
+    p.add_argument("--remote", metavar="REMOTE_OR_PATH", default=None,
+                   help="override configured rclone remote or local/FUSE Drive path for this command")
     p.add_argument("--lock-timeout", type=float, default=60, metavar="SECONDS")
     p.add_argument("--no-progress", action="store_true", help="disable transfer progress display")
     p.set_defaults(func=run_pull)
@@ -101,12 +122,16 @@ def _parser() -> argparse.ArgumentParser:
                        description="List cloud environments, or all versions of one environment.",
                        epilog=EPILOG_COMMON, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("environment", nargs="?", metavar="CONTAINER", help="show versions for this environment")
+    p.add_argument("--remote", metavar="REMOTE_OR_PATH", default=None,
+                   help="override configured rclone remote or local/FUSE Drive path for this command")
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("dverify", help="verify a published backup",
                        description="Verify the completion marker, manifest, checksums and every remote artifact using SHA-256 and gzip integrity.",
                        epilog=EPILOG_COMMON, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("target", metavar="<container>:<tag>", help="environment and version (or latest)")
+    p.add_argument("--remote", metavar="REMOTE_OR_PATH", default=None,
+                   help="override configured rclone remote or local/FUSE Drive path for this command")
     p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser("dstatus", help="show local and cloud status",
@@ -115,6 +140,8 @@ def _parser() -> argparse.ArgumentParser:
                        epilog=EPILOG_COMMON, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--runtime", choices=("auto", "docker", "udocker"), default=None,
                    help="force a container runtime for this command (default: auto-detect)")
+    p.add_argument("--remote", metavar="REMOTE_OR_PATH", default=None,
+                   help="override configured rclone remote or local/FUSE Drive path for this command")
     p.set_defaults(func=cmd_status)
     return parser
 
@@ -124,10 +151,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        config = load_config()
-        if getattr(args, "compression_level", None):
+        config = load_config(remote_override=getattr(args, "remote", None))
+        if getattr(args, "compression_level", None) is not None:
             config.compression_level = int(args.compression_level)
-        if getattr(args, "stop_timeout", None):
+        if getattr(args, "stop_timeout", None) is not None:
+            if int(args.stop_timeout) < 0:
+                raise util.UsageError("--stop-timeout must be >= 0")
             config.docker["stop_timeout_seconds"] = int(args.stop_timeout)
             config.udocker["stop_timeout_seconds"] = int(args.stop_timeout)
         return int(args.func(args, config))
