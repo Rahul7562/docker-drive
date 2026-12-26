@@ -10,7 +10,7 @@ Back up and restore versioned, runtime-independent container environments using
 
 1. **Direct local/FUSE Drive path backend** (no `rclone` needed) — activated
    automatically when `rclone.remote` or `--remote` / `DOCKER_DRIVE_REMOTE_ROOT`
-   starts with `/`, `~`, or `file://`.
+   starts with `/`, `~`, or `file://` (rejects non-local hosts, query/fragment, and decoded `..`).
 2. **`rclone` backend** (optional) — used for remote specs like `gdrive:` or
    `:local:/path`.
 
@@ -53,7 +53,8 @@ dstatus
   false`), `dpush` only deletes app-owned restore directories inside `~` and
   retains directories outside `~` (e.g. `/tmp`) with an explicit notice. Always
   run `dpull` inside `~` (e.g. `~/workspace`), or pass `--allow-outside-home`
-  explicitly. Protected system roots and `remote_root` are always blocked.
+  explicitly. Protected system roots, `remote_root`, and descendants inside
+  `remote_root` are always blocked.
 - **Bind mounts:** uDocker does not track `-v` bind mounts. Pass
   `--mount HOST:CONT[:ro]` to `dpush` for unmanaged binds. External binds are
   retained by default unless `--authorize-bind-delete ABS_PATH` or

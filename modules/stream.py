@@ -48,7 +48,7 @@ def _fsync_fd(fd: int) -> None:
 def _is_non_transient_local_errno(err: Optional[OSError]) -> bool:
     return err is not None and err.errno in (
         errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES, errno.EPERM, errno.ENOENT,
-        errno.EISDIR, errno.ENOTDIR, errno.EINVAL,
+        errno.EISDIR, errno.ENOTDIR, errno.EINVAL, errno.EFBIG, errno.ENAMETOOLONG,
     )
 
 
@@ -209,6 +209,9 @@ def upload_stream(
         stderr_handles: list = []
         procs: list[subprocess.Popen] = []
         local_fh = None
+        local_opened = False
+        upload_ok = False
+        prev_stdout = None
         try:
             if is_local:
                 try:
@@ -216,6 +219,7 @@ def upload_stream(
                     if parent:
                         os.makedirs(parent, exist_ok=True)
                     local_fh = open(remote_path, "wb")
+                    local_opened = True
                 except OSError as exc:
                     if exc.errno in (errno.ENOSPC, errno.EDQUOT):
                         raise util.SpaceError(f"{label} upload failed: cannot open {remote_path}: {exc}") from exc
@@ -229,7 +233,6 @@ def upload_stream(
                 stderr_files.append(path)
                 stderr_handles.append(handle)
 
-            prev_stdout = None
             for idx, cmd in enumerate(producers):
                 proc = subprocess.Popen(
                     cmd,
@@ -252,6 +255,7 @@ def upload_stream(
             )
             if prev_stdout is not None:
                 prev_stdout.close()
+                prev_stdout = None
             procs.append(gz)
             rclone = None
             if is_local:
@@ -382,6 +386,7 @@ def upload_stream(
             if size == 0:
                 raise util.AppError(f"{label} produced an empty archive; refusing to publish")
             uncompressed = _parse_tar_total(stderr_texts[len(producers) - 1])
+            upload_ok = True
             return UploadResult(hasher.hexdigest(), size, uncompressed, elapsed)
         except BaseException as exc:
             last_error = exc
@@ -389,9 +394,15 @@ def upload_stream(
             if not _is_transfer_failure(exc) or attempt >= attempts:
                 break
         finally:
+            if prev_stdout is not None:
+                with util.suppress(OSError):
+                    prev_stdout.close()
             if local_fh is not None:
                 with util.suppress(OSError):
                     local_fh.close()
+            if local_opened and not upload_ok and os.path.isfile(remote_path):
+                with util.suppress(OSError):
+                    os.unlink(remote_path)
             for handle in stderr_handles:
                 try:
                     handle.close()

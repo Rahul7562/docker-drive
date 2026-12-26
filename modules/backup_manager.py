@@ -324,6 +324,10 @@ def run_push(args, config) -> int:
             "--prune-udocker-layers is only supported with --runtime udocker",
             "Remove --prune-udocker-layers when pushing from Docker.",
         )
+    if getattr(args, "purge_source_image", False) and getattr(args, "no_purge_source_image", False):
+        raise util.UsageError(
+            "--purge-source-image and --no-purge-source-image cannot be used together",
+        )
 
     remove_src = (
         bool(
@@ -496,12 +500,19 @@ def run_push(args, config) -> int:
                             docker.setup_execmode(source_name, mode="P1")
                             reset_execmode = source_execmode
                         except util.AppError:
-                            if (
-                                source_execmode == "F1"
-                                and hasattr(docker, "has_host_prefixed_symlinks")
-                                and not docker.has_host_prefixed_symlinks(cdir)
-                            ):
-                                print("  Execmode    : F1 has no host-prefixed symlinks; archive is already portable")
+                            portable = (
+                                docker.is_container_portable(cdir)
+                                if hasattr(docker, "is_container_portable")
+                                else (
+                                    source_execmode == "F1"
+                                    and hasattr(docker, "has_host_prefixed_symlinks")
+                                    and not docker.has_host_prefixed_symlinks(cdir)
+                                )
+                            )
+                            if portable:
+                                print(f"  Execmode    : {source_execmode} has no host-prefixed symlinks or active patches; archive is portable")
+                                if source_execmode != "F1":
+                                    reset_execmode = source_execmode
                             else:
                                 raise
                     elif source_execmode.startswith(("R", "S")):
@@ -788,11 +799,9 @@ def run_push(args, config) -> int:
                 return util.EXIT_CLEANUP
             return util.EXIT_OK
         except BaseException as exc:
-            # Never delete source data on failure. Remove only staging/temp and the
-            # derived committed image; restore the source to its prior running state.
-            if not published and staging_created:
-                with util.suppress(Exception):
-                    rclone.purge(staging_remote)
+            # Never delete source data on failure. Staging/temp cleanup runs in
+            # finally:; remove only the derived committed image and restore the
+            # source to its prior execmode/running state.
             if not published and not is_dry_run:
                 if committed_id and not cleanup_done:
                     with util.suppress(Exception):

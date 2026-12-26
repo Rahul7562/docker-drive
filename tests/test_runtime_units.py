@@ -676,6 +676,14 @@ class TestConfigLocalRemoteEdgeCases(unittest.TestCase):
                 self._cfg(tmp, "file:///tmp/a", "../b")
             with self.assertRaises(util.AppError):
                 self._cfg(tmp, "/tmp/a", "sub/../b")
+            with self.assertRaises(util.AppError):
+                self._cfg(tmp, "file:///tmp/a/%2e%2e/evil", "b")
+            with self.assertRaises(util.AppError):
+                self._cfg(tmp, "/tmp/a", "b", override="file:///tmp/a/%2e%2e/evil")
+            with self.assertRaises(util.AppError):
+                self._cfg(tmp, "file:///tmp/a?query=1", "b")
+            with self.assertRaises(util.AppError):
+                self._cfg(tmp, "file:///tmp/a#frag", "b")
             self.assertFalse(DEFAULTS["cleanup"]["allow_outside_home"])
 
 
@@ -741,6 +749,18 @@ class TestLocalBackendSafetyAndAtomicity(unittest.TestCase):
 
         with self.assertRaises(util.AppError):
             self.mgr.remove_empty_dir(self.root)
+
+    def test_list_versions_fast_ignores_stale_temp_files(self):
+        from modules.version_manager import CloudStore
+        env_dir = os.path.join(self.root, "env1", "0.0.1")
+        os.makedirs(env_dir)
+        with open(os.path.join(env_dir, "complete.json"), "wb") as fh:
+            fh.write(b"{}")
+        with open(os.path.join(env_dir, ".ddm-tmp-stale"), "wb") as fh:
+            fh.write(b"x" * 1000)
+        versions = CloudStore(self.mgr).list_versions_fast("env1")
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["size"], 2)
 
     def test_list_json_has_modtime_and_skips_broken_symlink(self):
         env_dir = os.path.join(self.root, "env1", "0.0.1")
@@ -820,6 +840,12 @@ class TestStreamReliability(unittest.TestCase):
                 stream.upload_stream(self.config, ["true"], target_is_dir, "myvol", retries=1)
         self.assertIn("myvol", str(ctx.exception))
         popen_mock.assert_not_called()
+
+        # If Popen fails after opening the local file, no empty leftover file remains.
+        leftover = os.path.join(self.root, "env1", "0.0.1", "img.tar.gz")
+        with self.assertRaises(util.AppError):
+            stream.upload_stream(self.config, ["/nonexistent/ddm-bin"], leftover, "img", retries=1)
+        self.assertFalse(os.path.exists(leftover))
 
     def test_upload_handles_zero_write_and_fsync_and_no_rclone_stderr(self):
         dest = os.path.join(self.root, "out.gz")
@@ -921,13 +947,39 @@ class TestUdockerProcessAndPruneFixes(unittest.TestCase):
             "105": (["/usr/bin/python3", "/opt/image_archive.py", "produce", "--rootfs", real_cdir + "/ROOT"], []),
             "106": ([real_cdir + "/ROOT2/bin/sh"], []),
             "107": (["/bin/ls", "myenv"], []),
+            "108": (["/bin/sleep", "60"], [f"FAKECHROOT_BASE={real_cdir}/ROOT/".encode()]),
         }
         mgr = UdockerManager(self.config)
         with mock.patch("os.listdir", return_value=list(fake_procs.keys())), \
              mock.patch.object(mgr, "_read_cmdline", side_effect=lambda p: fake_procs[str(p)][0]), \
              mock.patch.object(mgr, "_read_environ", side_effect=lambda p: fake_procs[str(p)][1]):
             found = mgr.running_pids(cdir, names=["myenv"])
-        self.assertEqual(found, [101, 102, 103])
+        self.assertEqual(found, [101, 102, 103, 108])
+        self.assertFalse(mgr._is_udocker_cli_launcher(["proot", "-b", "/run:/run", "run", "myarg"]))
+        self.assertTrue(mgr._is_udocker_cli_launcher(["/usr/bin/python3", "-u", "/opt/udocker/maincmd.py", "run", "myenv"]))
+
+    def test_is_container_portable_checks_patch_and_ld(self):
+        from modules.udocker_manager import UdockerManager
+        cdir = os.path.join(self.tmp, "c-port")
+        ld_rel = "lib64/ld-linux-x86-64.so.2"
+        os.makedirs(os.path.join(cdir, "ROOT", "lib64"))
+        mgr = UdockerManager(self.config)
+        self.assertTrue(mgr.is_container_portable(cdir))
+        patch_path = os.path.join(cdir, "patch.path")
+        with open(patch_path, "w", encoding="utf-8") as fh:
+            fh.write(cdir)
+        self.assertFalse(mgr.is_container_portable(cdir))
+        os.unlink(patch_path)
+        with open(os.path.join(cdir, "ld.so.path"), "w", encoding="utf-8") as fh:
+            fh.write("/" + ld_rel)
+        with open(os.path.join(cdir, "ld.so.orig"), "wb") as fh:
+            fh.write(b"orig-ld")
+        with open(os.path.join(cdir, "ROOT", ld_rel), "wb") as fh:
+            fh.write(b"patched-ld")
+        self.assertFalse(mgr.is_container_portable(cdir))
+        with open(os.path.join(cdir, "ROOT", ld_rel), "wb") as fh:
+            fh.write(b"orig-ld")
+        self.assertTrue(mgr.is_container_portable(cdir))
 
     def test_container_execmode_and_host_prefixed_symlinks(self):
         from modules.udocker_manager import UdockerManager
@@ -1091,6 +1143,50 @@ class TestCleanupOutsideHomeAndProtections(unittest.TestCase):
         self.assertTrue(os.path.isdir(self.drive))
         self.assertTrue(r.failures)
 
+        # Descendants inside remote_root must also be blocked from deletion.
+        nested_backup = os.path.join(self.drive, "env1", "0.0.1")
+        os.makedirs(nested_backup)
+        with open(os.path.join(nested_backup, ".docker-drive-instance.json"), "w", encoding="utf-8") as fh:
+            json.dump({"app_owned": True, "container": "env--nested", "instance_dir": nested_backup}, fh)
+        nested_c = {
+            "Name": "/env--nested",
+            "Image": "",
+            "State": {"Running": False},
+            "Config": {"Labels": {self.config.label_instance: "env--nested"}},
+            "Mounts": [{"Type": "bind", "Source": nested_backup, "Destination": "/data"}],
+        }
+        nested_plans = [MountPlan(index=1, kind="bind", destination="/data", source=nested_backup,
+                                  read_only=False, name="nested", archive_rel="binds/nested.tar.gz",
+                                  restore_rel="binds/nested")]
+        r_nested = cleanup_local(
+            self.config, self._fake_docker(nested_c), nested_c, nested_plans,
+            committed_image_ref="docker-drive/env:1", committed_image_id="",
+            authorized_bind_paths={nested_backup}, allow_outside_home=True,
+        )
+        self.assertTrue(os.path.isdir(nested_backup))
+        self.assertTrue(r_nested.failures)
+
+        # Instance tracking metadata is kept when removing the container fails.
+        meta_path = self.config.instance_meta_path("env--keepmeta")
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            json.dump({"app_owned": True, "container": "env--keepmeta"}, fh)
+        fail_d = self._fake_docker({
+            "Name": "/env--keepmeta",
+            "Image": "",
+            "State": {"Running": False},
+            "Config": {"Labels": {self.config.label_instance: "env--keepmeta"}},
+            "Mounts": [],
+        })
+        def boom_rm(name):
+            raise util.AppError("rm failed")
+        fail_d.remove_container = boom_rm
+        cleanup_local(
+            self.config, fail_d, fail_d.c, [],
+            committed_image_ref="docker-drive/env:1", committed_image_id="",
+            authorized_bind_paths=set(),
+        )
+        self.assertTrue(os.path.isfile(meta_path))
+
 
 class TestCLIFlagsAndEarlyValidation(unittest.TestCase):
     def setUp(self):
@@ -1170,6 +1266,13 @@ class TestCLIFlagsAndEarlyValidation(unittest.TestCase):
         with mock.patch.object(restore_manager.runtime_mod, "detect_runtime", return_value=fake_ud_session):
             with self.assertRaises(util.UsageError):
                 restore_manager.run_pull(args_bad, self.config)
+        args_conflict = SimpleNamespace(
+            target="e:1", runtime="udocker", execmode="F1", drop_image=True,
+            no_drop_image=True, no_progress=True, lock_timeout=5, dry_run=True,
+        )
+        with mock.patch.object(restore_manager.runtime_mod, "detect_runtime", return_value=fake_ud_session):
+            with self.assertRaises(util.UsageError):
+                restore_manager.run_pull(args_conflict, self.config)
 
     def test_dpush_dry_run_does_not_purge_staging_and_docker_rejects_prune(self):
         from modules import backup_manager
@@ -1280,15 +1383,37 @@ class TestCLIFlagsAndEarlyValidation(unittest.TestCase):
             dry_run=False, replace_incomplete=False, delete_binds=False,
             authorize_bind_delete=[], yes=False, lock_timeout=5, no_progress=True,
         )
-        with mock.patch.object(backup_manager.runtime_mod, "detect_runtime", return_value=sess):
+        with mock.patch.object(backup_manager.runtime_mod, "detect_runtime", return_value=sess), \
+             mock.patch("modules.rclone_manager.RcloneManager.purge", wraps=backup_manager.RcloneManager(self.config).purge) as purge_spy:
             with self.assertRaises(util.AppError):
                 backup_manager.run_push(args_push, self.config)
         self.assertEqual(pid_queries, [(self.tmp, ["env1"])])
         self.assertTrue(stop_calls)
         self.assertEqual(exec_calls, [("env1", "P1"), ("env1", "F3")])
         self.assertEqual(start_calls, ["env1"])
+        self.assertEqual(purge_spy.call_count, 1)
         # Empty _staging dir should also be removed after failure purge.
         self.assertFalse(os.path.exists(self.config.rclone_path("_staging")))
+
+        # Contradictory --purge-source-image / --no-purge-source-image rejected.
+        args_both = SimpleNamespace(**dict(args_push.__dict__, purge_source_image=True, no_purge_source_image=True))
+        with mock.patch.object(backup_manager.runtime_mod, "detect_runtime", return_value=sess):
+            with self.assertRaises(util.UsageError):
+                backup_manager.run_push(args_both, self.config)
+
+        # F3 with zero symlinks/patches tolerates udocker empty-links exit 1 and still restores F3.
+        exec_calls.clear()
+        def fail_p1_only(name, mode=None):
+            exec_calls.append((name, mode))
+            if mode == "P1":
+                raise util.AppError("container setup failed")
+            return mode
+        mgr.setup_execmode.side_effect = fail_p1_only
+        mgr.is_container_portable.return_value = True
+        with mock.patch.object(backup_manager.runtime_mod, "detect_runtime", return_value=sess):
+            with self.assertRaises(util.AppError):
+                backup_manager.run_push(args_push, self.config)
+        self.assertEqual(exec_calls, [("env1", "P1"), ("env1", "F3")])
 
     def test_install_sh_local_remote_and_uninstall_vs_purge(self):
         install_sh = os.path.join(BASE, "install.sh")
@@ -1329,6 +1454,34 @@ class TestCLIFlagsAndEarlyValidation(unittest.TestCase):
         p4 = subprocess.run(["bash", install_sh, "--uninstall", "--purge", "--no-bashrc"], env=env, capture_output=True, text=True)
         self.assertEqual(p4.returncode, 0, p4.stderr + p4.stdout)
         self.assertFalse(os.path.exists(dd_home))
+
+        # Paths containing spaces must print intact in install.sh summary.
+        space_drive = os.path.join(self.tmp, "My Drive")
+        os.makedirs(os.path.join(space_drive, "docker drive"))
+        dd_home3 = os.path.join(home, ".local", "share", "dd3")
+        env3 = dict(env, DOCKER_DRIVE_HOME=dd_home3)
+        p5 = subprocess.run(
+            ["bash", install_sh, "--no-rclone", "--no-bashrc", "--remote", space_drive, "--remote-root", "docker drive"],
+            env=env3, capture_output=True, text=True,
+        )
+        self.assertEqual(p5.returncode, 0, p5.stderr + p5.stdout)
+        self.assertIn(f"remote      : {space_drive}", p5.stdout)
+        self.assertIn("remote root : docker drive", p5.stdout)
+        self.assertIn("is reachable.", p5.stdout)
+
+        # Reinstalling with a different --remote while preserving existing rclone config.json
+        # must not claim the old remote is reachable.
+        dd_home4 = os.path.join(home, ".local", "share", "dd4")
+        os.makedirs(dd_home4)
+        with open(os.path.join(dd_home4, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"rclone": {"remote": "gdrive:", "root": "Docker-Images"}}, fh)
+        env4 = dict(env, DOCKER_DRIVE_HOME=dd_home4)
+        p6 = subprocess.run(
+            ["bash", install_sh, "--no-rclone", "--no-bashrc", "--remote", drive_dir, "--remote-root", ""],
+            env=env4, capture_output=True, text=True,
+        )
+        self.assertEqual(p6.returncode, 0, p6.stderr + p6.stdout)
+        self.assertNotIn("gdrive:Docker-Images is reachable", p6.stdout)
 
 
 if __name__ == "__main__":

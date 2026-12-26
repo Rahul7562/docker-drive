@@ -59,7 +59,12 @@ def main():
         raise SystemExit("set DOCKER_DRIVE_REMOTE_ROOT to an isolated test directory")
     if "Docker-Images-Test" not in root and os.environ.get("DDM_TEST_CONFIRM") != "1":
         raise SystemExit("refusing: remote override does not look like an isolated test directory")
-    config = load_config()
+    is_local = root.startswith(("/", "~", "file://"))
+    local_root = ""
+    if is_local:
+        from modules.config import _resolve_remote_root
+        is_local, local_root = _resolve_remote_root("", "", root)
+    config = load_config(remote_override=root)
     docker = DockerManager(config)
     docker.daemon_ok()
     docker.ensure_helper_image()
@@ -68,23 +73,66 @@ def main():
     work = tempfile.mkdtemp(prefix="ddm-it-", dir=os.path.expanduser("~"))
     bind = os.path.join(work, "bind")
     os.makedirs(bind)
-    open(os.path.join(bind, "workspace.txt"), "w").write("workspace-data\n")
+    with open(os.path.join(bind, "workspace.txt"), "w", encoding="utf-8") as fh:
+        fh.write("workspace-data\n")
     named = f"{env}-named"
     anonymous = None
     created_containers = set()
     instance_dirs = []
     cli_env = dict(os.environ)
     cli_env["DOCKER_DRIVE_REMOTE_ROOT"] = root
+
+    def read_remote_bytes(rel: str) -> bytes:
+        if is_local:
+            with open(os.path.join(local_root, rel), "rb") as fh:
+                return fh.read()
+        return sh([RCLONE, "cat", f"{root}/{rel}", "--log-level", "ERROR"]).stdout.encode()
+
+    def write_remote_bytes(rel: str, data: bytes) -> None:
+        if is_local:
+            target = os.path.join(local_root, rel)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as fh:
+                fh.write(data)
+            return
+        subprocess.run(
+            [RCLONE, "rcat", f"{root}/{rel}", "--log-level", "ERROR"],
+            input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        )
+
+    def purge_remote() -> None:
+        if is_local:
+            shutil.rmtree(local_root, ignore_errors=True)
+            return
+        sh([RCLONE, "purge", root, "--log-level", "ERROR"], check=False)
+
     fake_rclone = os.path.join(work, "fake-rclone")
-    open(fake_rclone, "w").write(
-        "#!/usr/bin/env bash\n"
-        "joined=\" $* \"\n"
-        "if [[ \"$joined\" == *\" rcat \"* && \"$joined\" == *\"image.tar.gz\"* ]]; then\n"
-        "  head -c 4096 >/dev/null 2>&1 || true; echo 'simulated upload failure' >&2; exit 1\n"
-        "fi\n"
-        f"exec {RCLONE} \"$@\"\n"
-    )
+    with open(fake_rclone, "w", encoding="utf-8") as fh:
+        fh.write(
+            "#!/usr/bin/env bash\n"
+            "joined=\" $* \"\n"
+            "if [[ \"$joined\" == *\" rcat \"* && \"$joined\" == *\"image.tar.gz\"* ]]; then\n"
+            "  head -c 4096 >/dev/null 2>&1 || true; echo 'simulated upload failure' >&2; exit 1\n"
+            "fi\n"
+            f"exec {RCLONE} \"$@\"\n"
+        )
     os.chmod(fake_rclone, 0o755)
+    fake_comp_dir = os.path.join(work, "fake-comp")
+    os.makedirs(fake_comp_dir)
+    for prog in ("gzip", "pigz"):
+        real_prog = shutil.which(prog)
+        if not real_prog:
+            continue
+        wrapper = os.path.join(fake_comp_dir, prog)
+        with open(wrapper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env bash\n"
+                f"if [ \"${{1:-}}\" = \"-t\" ] || [ \"${{1:-}}\" = \"-dc\" ]; then exec {real_prog} \"$@\"; fi\n"
+                "head -c 4096 >/dev/null 2>&1 || true\n"
+                "echo 'simulated compression failure' >&2\n"
+                "exit 1\n"
+            )
+        os.chmod(wrapper, 0o755)
 
     def cleanup():
         for c in list(created_containers):
@@ -112,7 +160,7 @@ def main():
             if f.startswith(env):
                 os.unlink(os.path.join(config.instance_dir, f))
         if not args.keep_cloud:
-            sh([RCLONE, "purge", root, "--log-level", "ERROR"], check=False)
+            purge_remote()
 
     try:
         step("create disposable environment")
@@ -144,7 +192,7 @@ def main():
         sh([os.path.join(BIN, "dverify"), f"{env}:0.0.1"], env=cli_env)
         listing = sh([os.path.join(BIN, "dlist"), env], env=cli_env).stdout
         assert "0.0.1" in listing and "LATEST" in listing
-        total = json.loads(sh([RCLONE, "cat", f"{root}/{env}/0.0.1/manifest.json", "--log-level", "ERROR"]).stdout)
+        total = json.loads(read_remote_bytes(f"{env}/0.0.1/manifest.json"))
         assert total["backup_status"] == "complete"
 
         step("pull 0.0.1 and verify data")
@@ -187,13 +235,16 @@ def main():
         created_containers.discard(latest)
 
         step("failed upload preserves local data and latest")
-        before_latest = json.loads(sh([RCLONE, "cat", f"{root}/{env}/latest.json", "--log-level", "ERROR"]).stdout)["version"]
+        before_latest = json.loads(read_remote_bytes(f"{env}/latest.json"))["version"]
         fail_env = dict(cli_env)
-        fail_env["DOCKER_DRIVE_RCLONE"] = fake_rclone
+        if is_local:
+            fail_env["PATH"] = fake_comp_dir + ":" + fail_env.get("PATH", "")
+        else:
+            fail_env["DOCKER_DRIVE_RCLONE"] = fake_rclone
         p = sh([os.path.join(BIN, "dpush"), f"{env}:0.0.9", "--from", instance1], env=fail_env, check=False)
-        assert p.returncode != 0
+        assert p.returncode != 0, f"expected failed push, got 0:\n{p.stdout}"
         assert "running" in sh([DOCKER, "inspect", instance1, "--format", "{{.State.Status}}"]).stdout
-        after_latest = json.loads(sh([RCLONE, "cat", f"{root}/{env}/latest.json", "--log-level", "ERROR"]).stdout)["version"]
+        after_latest = json.loads(read_remote_bytes(f"{env}/latest.json"))["version"]
         assert before_latest == after_latest == "0.0.3"
         assert sh([DOCKER, "image", "inspect", f"docker-drive/{env}:0.0.9"], check=False).returncode != 0
 
@@ -203,10 +254,7 @@ def main():
         assert "running" in sh([DOCKER, "inspect", instance1, "--format", "{{.State.Status}}"]).stdout
 
         step("corrupted backup fails safely")
-        subprocess.run(
-            [RCLONE, "rcat", f"{root}/{env}/0.0.2/image.tar.gz", "--log-level", "ERROR"],
-            input=b"corrupt backup\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-        )
+        write_remote_bytes(f"{env}/0.0.2/image.tar.gz", b"corrupt backup\n")
         p = sh([os.path.join(BIN, "dverify"), f"{env}:0.0.2"], env=cli_env, check=False)
         assert p.returncode != 0
         bad = os.path.join(work, "bad")

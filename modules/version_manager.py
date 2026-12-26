@@ -350,6 +350,8 @@ class CloudStore:
             parts = rel.split("/")
             if len(parts) < 2 or not TAG_RE.match(parts[0]):
                 continue
+            if parts[-1].startswith(".ddm-tmp-"):
+                continue
             tag = parts[0]
             info = tags.setdefault(tag, {"tag": tag, "size": 0, "complete": False, "published_at": ""})
             info["size"] += int(item.get("Size") or 0)

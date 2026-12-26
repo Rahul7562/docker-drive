@@ -118,6 +118,11 @@ class UdockerManager:
     def has_host_prefixed_symlinks(self, container_dir: str) -> bool:
         """Return True if any symlink under ``ROOT/`` points at ``<container_dir>/ROOT``."""
         real_dir = os.path.realpath(container_dir)
+        abs_dir = os.path.abspath(container_dir)
+        root_prefixes = {
+            os.path.join(real_dir, "ROOT"),
+            os.path.join(abs_dir, "ROOT"),
+        }
         real_root = os.path.join(real_dir, "ROOT")
         if not os.path.isdir(real_root):
             return False
@@ -130,9 +135,31 @@ class UdockerManager:
                     target = os.readlink(full)
                 except OSError:
                     continue
-                if target == real_root or target.startswith(real_root + os.sep):
+                if any(target == p or target.startswith(p + os.sep) for p in root_prefixes):
                     return True
         return False
+
+    def is_container_portable(self, container_dir: str) -> bool:
+        """Return True if ``ROOT/`` has no host-prefixed symlinks, patch.path, or patched ld.so."""
+        if not container_dir or self.has_host_prefixed_symlinks(container_dir):
+            return False
+        if os.path.exists(os.path.join(container_dir, "patch.path")):
+            return False
+        ld_orig = os.path.join(container_dir, "ld.so.orig")
+        ld_path_file = os.path.join(container_dir, "ld.so.path")
+        if os.path.isfile(ld_orig) and os.path.isfile(ld_path_file):
+            try:
+                with open(ld_path_file, "r", encoding="utf-8", errors="replace") as fh:
+                    rel_ld = fh.read().strip().lstrip("/")
+                if rel_ld:
+                    active_ld = os.path.join(os.path.realpath(container_dir), "ROOT", rel_ld)
+                    if os.path.isfile(active_ld):
+                        with open(ld_orig, "rb") as fo, open(active_ld, "rb") as fa:
+                            if fo.read() != fa.read():
+                                return False
+            except OSError:
+                return False
+        return True
 
     def setup_execmode(self, name: str, mode: Optional[str] = None) -> str:
         """Apply an execution mode to a container via ``udocker setup``."""
@@ -451,7 +478,7 @@ class UdockerManager:
         if not inst.get("run_argv"):
             for pid in sorted(pids):
                 argv = self._read_cmdline(pid)
-                if self._is_udocker_launcher(argv) and "run" in argv:
+                if self._is_udocker_cli_launcher(argv) and "run" in argv:
                     inst["run_argv"] = argv[argv.index("run"):]
                     break
         target_pids = set(pids)
@@ -542,11 +569,11 @@ class UdockerManager:
         return found
 
     @staticmethod
-    def _is_udocker_launcher(argv: list[str]) -> bool:
+    def _is_udocker_cli_launcher(argv: list[str]) -> bool:
         if not argv:
             return False
         exe = os.path.basename(argv[0])
-        if exe in ("udocker", "maincmd.py") or exe.startswith("proot"):
+        if exe in ("udocker", "maincmd.py"):
             return True
         if exe.startswith("python"):
             for arg in argv[1:6]:
@@ -554,6 +581,14 @@ class UdockerManager:
                 if base in ("udocker", "maincmd.py"):
                     return True
         return False
+
+    @classmethod
+    def _is_udocker_launcher(cls, argv: list[str]) -> bool:
+        if not argv:
+            return False
+        if os.path.basename(argv[0]).startswith("proot"):
+            return True
+        return cls._is_udocker_cli_launcher(argv)
 
     @staticmethod
     def _is_root_exec(argv: list[str], root_prefix: str) -> bool:
@@ -630,6 +665,7 @@ class UdockerManager:
         real = os.path.realpath(container_dir)
         root_prefix = real + "/ROOT"
         fakechroot_marker = f"FAKECHROOT_BASE={root_prefix}".encode()
+        fakechroot_marker_slash = fakechroot_marker + b"/"
         wanted = {str(n) for n in names if n}
         pids: list[int] = []
         self_pid = os.getpid()
@@ -660,7 +696,7 @@ class UdockerManager:
                 matched = True
             else:
                 env_entries = self._read_environ(pid)
-                if fakechroot_marker in env_entries:
+                if fakechroot_marker in env_entries or fakechroot_marker_slash in env_entries:
                     matched = True
             if matched:
                 pids.append(pid)

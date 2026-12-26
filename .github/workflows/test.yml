@@ -55,6 +55,7 @@ jobs:
           DOCKER_DRIVE_REMOTE_ROOT: "/tmp/ddm-ci/Docker-Images-Direct"
           DDM_TEST_CONFIRM: "1"
         run: |
+          rm -f "$HOME/.local/share/docker-drive/config.json"
           mkdir -p /tmp/ddm-ci/Docker-Images-Direct
           DDM_SOURCE_DIR="$PWD" ./install.sh --no-bashrc --no-rclone --remote /tmp/ddm-ci/Docker-Images-Direct --remote-root ""
           python3 tests/integration_test.py

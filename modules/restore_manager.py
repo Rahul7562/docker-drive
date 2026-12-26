@@ -613,6 +613,9 @@ def _cleanup_failed_restore(config, docker, *, instance_dir: str, container: Opt
     if instance_dir and os.path.exists(instance_dir):
         try:
             remote_root = getattr(config, "remote_root", "") or ""
+            remote_root_real = os.path.realpath(remote_root) if os.path.isabs(remote_root) else ""
+            if remote_root_real and util.paths_overlap(os.path.realpath(instance_dir), remote_root_real):
+                raise util.AppError(f"refusing to delete {instance_dir}: overlaps backup storage root {remote_root_real}")
             protected = [
                 os.getcwd(), os.path.expanduser("~"), config.data_home,
                 remote_root if os.path.isabs(remote_root) else "",
@@ -632,6 +635,8 @@ def run_pull(args, config) -> int:
     execmode_arg = getattr(args, "execmode", None)
     drop_image_arg = bool(getattr(args, "drop_image", False))
     no_drop_image_arg = bool(getattr(args, "no_drop_image", False))
+    if drop_image_arg and no_drop_image_arg:
+        raise util.UsageError("--drop-image and --no-drop-image cannot be used together")
     if runtime_name == "docker":
         if execmode_arg is not None:
             raise util.UsageError(
@@ -812,6 +817,11 @@ def run_pull(args, config) -> int:
                         )
                     print(f"  Replacing   : interrupted restore directory {instance_dir}")
                     remote_root = getattr(config, "remote_root", "") or ""
+                    remote_root_real = os.path.realpath(remote_root) if os.path.isabs(remote_root) else ""
+                    if remote_root_real and util.paths_overlap(os.path.realpath(instance_dir), remote_root_real):
+                        raise util.AppError(
+                            f"refusing to delete {instance_dir}: overlaps backup storage root {remote_root_real}"
+                        )
                     docker.remove_tree_as_root(
                         instance_dir,
                         protected_roots=[

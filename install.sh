@@ -50,6 +50,8 @@ EDIT_BASHRC=1
 CONFIGURE_RCLONE="auto"
 LOCAL_REMOTE=0
 RCLONE_READY=0
+CONFIG_CREATED=0
+CONFIGURED_TARGET=""
 TMP_DIR=""
 
 COMMANDS=(dpush dpull dlist dverify dstatus)
@@ -454,6 +456,7 @@ PY
         else
             warn "could not validate local/FUSE Drive path: $REMOTE (root: $REMOTE_ROOT)"
         fi
+        CONFIGURED_TARGET="$resolved_path"
         return 0
     fi
 
@@ -504,6 +507,7 @@ PY
 
     if command -v "$RCLONE_BIN" >/dev/null 2>&1; then
         local target="${REMOTE}${REMOTE_ROOT}"
+        CONFIGURED_TARGET="$target"
         if [ -n "$REMOTE_ROOT" ]; then
             if "$RCLONE_BIN" mkdir "$target" >/dev/null 2>&1; then
                 RCLONE_READY=1
@@ -537,15 +541,21 @@ with open(target, "w", encoding="utf-8") as fh:
     fh.write("\n")
 os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
 PY
+        CONFIG_CREATED=1
         say "  config : $INSTALL_DIR/config.json (created)"
     else
+        CONFIG_CREATED=0
         say "  config : keeping existing $INSTALL_DIR/config.json"
     fi
 }
 
 print_config_help() {
-    local effective_remote effective_root display_path is_local
-    read -r effective_remote effective_root display_path is_local < <("$PYTHON_BIN" - "$INSTALL_DIR/config.json" <<'PY'
+    local effective_remote="" effective_root="" display_path="" is_local="0"
+    local parsed_lines=()
+    local line=""
+    while IFS= read -r line; do
+        parsed_lines+=("$line")
+    done < <("$PYTHON_BIN" - "$INSTALL_DIR/config.json" <<'PY'
 import json, os, sys, urllib.parse
 cfg = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 remote = str(cfg.get("rclone", {}).get("remote", "") or "")
@@ -553,17 +563,34 @@ root = str(cfg.get("rclone", {}).get("root", "") or "")
 if remote.startswith(("file://", "/", "~")):
     if remote.startswith("file://"):
         u = urllib.parse.urlsplit(remote)
-        base = urllib.parse.unquote(u.path or "")
+        if u.netloc not in ("", "localhost") or not u.path.startswith("/"):
+            base = remote
+        else:
+            base = urllib.parse.unquote(u.path)
     else:
         base = os.path.expanduser(remote)
     parts = [p for p in root.strip("/").split("/") if p and p != "."]
     path = os.path.normpath(base.rstrip("/") + "/" + "/".join(parts)) if parts else (os.path.normpath(base) or "/")
-    print(remote, root or "<empty>", path, "1")
+    print(remote)
+    print(root or "<empty>")
+    print(path)
+    print("1")
 else:
     r = remote if remote.endswith(":") or not remote else remote + ":"
-    print(remote or "<not set>", root or "<empty>", r + root.strip("/"), "0")
+    print(remote or "<not set>")
+    print(root or "<empty>")
+    print(r + root.strip("/"))
+    print("0")
 PY
 )
+    effective_remote="${parsed_lines[0]:-}"
+    effective_root="${parsed_lines[1]:-}"
+    display_path="${parsed_lines[2]:-}"
+    is_local="${parsed_lines[3]:-0}"
+    if [ "$CONFIG_CREATED" -eq 0 ] && [ "$display_path" != "$CONFIGURED_TARGET" ]; then
+        # Existing config.json differs from what setup_rclone probed; do not report stale readiness.
+        RCLONE_READY=0
+    fi
     say ""
     say "Configuration:"
     say "  file        : $INSTALL_DIR/config.json"
@@ -579,6 +606,7 @@ PY
         say "  remote root : $effective_root"
         say "  backup path : $display_path/<environment>/<version>/"
     else
+        LOCAL_REMOTE=0
         say "  backend     : rclone ($RCLONE_BIN)"
         say "  remote      : $effective_remote"
         say "  remote root : $effective_root"

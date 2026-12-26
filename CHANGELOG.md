@@ -38,32 +38,46 @@
   `OSError` (no misleading `"rclone closed the upload stream early"`); skipped
   unused `rclone` stderr temp files in local mode.
 - `config.py`: fixed `file://localhost/...`, empty `file://`, non-local
-  `file://host/...`, `/` with empty root, and `rclone.root` `..` traversal.
+  `file://host/...`, `/` with empty root, percent-encoded `..` and
+  query/fragment rejection in `file://` URIs, and `rclone.root` `..` traversal.
 - `udocker_manager.py` & `backup_manager.py`: reset `F1`–`F4` containers to
   `P1` temporarily before archiving `ROOT/` (preventing leaked host-absolute
-  symlinks, patched `ld.so`, and patched ELF interpreters) and restored prior
+  symlinks, patched `ld.so`, and patched ELF interpreters, including zero-symlink
+  `F2`–`F4` containers via `is_container_portable()`) and restored prior
   execmode on `--keep-local` or failure; improved `running_pids()` (flagged
-  `python -u maincmd.py`, `ld-linux`/`ROOT/` exec, `FAKECHROOT_BASE` environ)
-  and descendant signaling; fixed nested empty dir pruning in
-  `prune_unused_layers()` with a `<topdir>` lock; honored `was_running`,
-  `inst["pid"]`, and `names`; avoided purging staging during `--dry-run`.
+  `python -u maincmd.py`, `ld-linux`/`ROOT/` exec, `FAKECHROOT_BASE` with or
+  without trailing `/`) and descendant signaling; excluded `proot` from
+  `run_argv` capture; fixed nested empty dir pruning in `prune_unused_layers()`
+  with a `<topdir>` lock; honored `was_running`, `inst["pid"]`, and `names`;
+  avoided purging staging during `--dry-run` and duplicate staging purge on
+  failure; rejected contradictory purge/no-purge flags.
 - `cleanup.py`: reported outside-`~` retention explicitly; added `remote_root`
-  to hard-protected paths (and stopped stripping hard-protected roots during
-  instance deletion); used `config.udocker["stop_timeout_seconds"]` for uDocker.
+  (and all descendants inside `remote_root`) to protected deletion checks for
+  both binds and instance dirs; kept instance metadata if container removal
+  fails; used `config.udocker["stop_timeout_seconds"]` for uDocker.
 - `restore_manager.py`: validated `execmode` early (including `--dry-run`);
-  rejected `--execmode`/`--drop-image` on Docker; honored
-  `cleanup.prune_udocker_layers` when dropping images and printed freed
-  count/bytes; warned explicitly when `:ro` mounts cannot be enforced by uDocker.
+  rejected `--execmode`/`--drop-image` on Docker and contradictory
+  `--drop-image`/`--no-drop-image`; blocked deleting descendants of
+  `remote_root` during cleanup/replace; honored `cleanup.prune_udocker_layers`
+  when dropping images and printed freed count/bytes; warned explicitly when
+  `:ro` mounts cannot be enforced by uDocker.
+- `version_manager.py`: ignored leftover `.ddm-tmp-*` files in
+  `list_versions_fast()`.
+- `stream.py`: unlinked local destination if `Popen` fails after opening it and
+  closed `prev_stdout` on setup failure.
 - `docker_drive.py`: fixed `--stop-timeout 0` truthy check and stale epilog.
 - `install.sh`: stopped appending `:` to local/`file://` remotes; skipped
   `rclone` under `--with-deps --no-rclone` and local remotes; pinned uDocker
   download URL to `1.3.17`; defaulted `REPO_REF` to `udocker-drive`; made
   `--uninstall` preserve `config.json`/runtime data while `--purge` deletes
-  everything; fixed local backup path formatting in summary output.
+  everything; fixed paths containing spaces and stale `Remote check: ... is
+  reachable.` output in `print_config_help()`.
 - Tests & CI: added `gzip` fallback in `tests/test_helpers.py`, closed leaked
   file handles and subprocess pipes (`-W error::ResourceWarning` clean),
-  installed `pigz` and added direct-backend Docker E2E in CI, and triggered CI
-  on `udocker-drive`.
+  made `tests/integration_test.py` backend-aware (direct filesystem failure
+  injection via fake `pigz`/`gzip` wrapper), reset `config.json` before the
+  direct-backend CI step, installed `pigz` in CI, and triggered CI on
+  `udocker-drive`.
 
 ## 2.0.0 — runtime-independent backups
 

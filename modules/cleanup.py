@@ -265,6 +265,7 @@ def cleanup_local(
 
     # Delete authorized external bind paths (never app-owned instance contents here).
     remote_root = getattr(config, "remote_root", "") or ""
+    remote_root_real = os.path.realpath(remote_root) if os.path.isabs(remote_root) else ""
     cleanup_cfg = getattr(config, "cleanup", None) or {}
     hard_protected = [
         os.path.expanduser("~"),
@@ -283,6 +284,8 @@ def cleanup_local(
         try:
             if os.path.islink(src):
                 raise util.AppError("refusing to delete a symlink bind source; delete it manually after inspection")
+            if remote_root_real and util.paths_overlap(os.path.realpath(src), remote_root_real):
+                raise util.AppError(f"refusing to delete {src}: overlaps backup storage root {remote_root_real}")
             nested = [other for other in all_bind_sources
                       if other != src and util.path_is_within(os.path.realpath(other), os.path.realpath(src))]
             if any(other not in bind_delete for other in nested):
@@ -302,6 +305,10 @@ def cleanup_local(
         try:
             if _overlaps(instance_root, others):
                 result.retained.append(f"instance directory {instance_root} (shared with another container)")
+            elif remote_root_real and util.paths_overlap(os.path.realpath(instance_root), remote_root_real):
+                raise util.AppError(
+                    f"refusing to delete {instance_root}: overlaps backup storage root {remote_root_real}"
+                )
             else:
                 # Never strip hard-protected roots (e.g. ~, cwd, remote_root, data_home)
                 # even if an app-owned marker was forged inside one of them.
@@ -372,9 +379,11 @@ def cleanup_local(
         except Exception as exc:
             result.failures.append(f"network {network_name}: {exc}")
 
-    # For non-instance containers, remove only app metadata, never user files.
+    # For non-instance containers, remove only app metadata, never user files
+    # (keep it if removing the container itself failed).
     inst = labels.get(config.label_instance)
-    if inst:
+    container_failed = any(f.startswith(f"container {name}:") for f in result.failures)
+    if inst and not container_failed:
         util.remove_file(config.instance_meta_path(inst))
 
     if hasattr(docker, "repo_usage_bytes"):

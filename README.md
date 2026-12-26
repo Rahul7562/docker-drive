@@ -60,8 +60,9 @@ The installer is fully automated:
 - **automatically adds the command directory to `~/.bashrc`** (a timestamped
   backup of the file is saved first, and the update is skipped if the path is
   already present);
-- detects your rclone remote, or offers to run `rclone config` when an
-  interactive terminal is available;
+- detects your rclone remote (or uses a mounted local/FUSE Drive path when
+  `--remote /path/to/MyDrive --no-rclone` is given), or offers to run
+  `rclone config` when an interactive terminal is available;
 - writes `config.json` and prints its exact location, the resolved cloud path
   and how to change it;
 - verifies the installation.
@@ -303,8 +304,9 @@ dpush env-1:0.0.2 --from env-1--latest --keep-local
 3. Inspects the container configuration and **every mount**. Unsupported mounts
    fail before the container is stopped.
 4. Rejects duplicate version tags. Published versions are immutable.
-5. Stops the container gracefully and commits it to
-   `docker-drive/<env>:<tag>`.
+5. Stops the container gracefully (on Docker commits it to
+   `docker-drive/<env>:<tag>`; on uDocker temporarily resets `F1`–`F4` → `P1`
+   for portable archiving).
 6. Streams the image directly to Google Drive:
    - Docker: `docker save | pigz | rclone rcat` (native format);
    - uDocker: `portable-image-producer | pigz | rclone rcat` where the
@@ -342,8 +344,6 @@ verification, and `latest` is never updated after a failure.
 
 The container is never started until all required data is restored and
 verified.
-
----
 
 ---
 
@@ -966,7 +966,8 @@ them.
 Safety rules that apply on both runtimes:
 
 - an app-owned instance directory is auto-deleted only when it lives under
-  `$HOME` (instances restored elsewhere are retained and reported);
+  `$HOME` unless `--allow-outside-home` or `cleanup.allow_outside_home: true`
+  is set (instances restored elsewhere are retained with an explicit notice);
 - a bind path is never deleted if a protected path is nested inside it;
 - a uDocker container is removed only after the backup is published and
   verified; its instance directory and bind data follow the same rules as
@@ -1189,8 +1190,6 @@ Each environment has independent version management.
 Google Drive has no transactional multi-file operations, so publication is
 layered: staging → server-side copy → independent verification → completion
 marker → latest reference.
-
----
 
 ---
 

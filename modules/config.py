@@ -98,11 +98,15 @@ def _parse_file_uri(spec: str) -> str:
         raise util.AppError(
             f"configuration error: unsupported non-local file:// host {parsed.netloc!r} in {spec!r}"
         )
+    if parsed.query or parsed.fragment:
+        raise util.AppError(f"configuration error: file:// URI must not include query or fragment: {spec!r}")
     path = urllib.parse.unquote(parsed.path or "")
     if not path or not path.startswith("/"):
         raise util.AppError(f"configuration error: file:// URI must include an absolute path: {spec!r}")
     if "\x00" in path or "\n" in path:
         raise util.AppError(f"configuration error: invalid decoded character in remote URI: {spec!r}")
+    if any(p == ".." for p in path.split("/") if p):
+        raise util.AppError(f"configuration error: remote URI must not contain '..': {spec!r}")
     return path
 
 
@@ -128,10 +132,11 @@ def _normalize_local_base(spec: str) -> str:
 def _resolve_remote_root(remote: str, root: str, override: str) -> tuple[bool, str]:
     if override:
         if override.startswith(("file://", "/", "~")):
+            if not override.startswith("file://"):
+                raw_parts = [p for p in override.split("/") if p]
+                if any(p == ".." for p in raw_parts):
+                    raise util.AppError(f"configuration error: remote override must not contain '..': {override!r}")
             combined = _normalize_local_base(override)
-            raw_parts = [p for p in override.split("/") if p]
-            if any(p == ".." for p in raw_parts):
-                raise util.AppError(f"configuration error: remote override must not contain '..': {override!r}")
             return True, combined
         if not override.strip():
             raise util.AppError("configuration error: empty remote override")
