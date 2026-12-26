@@ -1042,11 +1042,14 @@ class TestCleanupOutsideHomeAndProtections(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ddm-clean-ext-")
         self.drive = os.path.join(self.tmp, "drive")
+        self.dd_home = os.path.join(self.tmp, "dd-home")
         os.makedirs(self.drive)
+        os.makedirs(self.dd_home)
         cfg_path = os.path.join(self.tmp, "cfg.json")
         with open(cfg_path, "w", encoding="utf-8") as fh:
             json.dump({"rclone": {"remote": self.drive, "root": ""}}, fh)
-        self.config = load_config(path_override=cfg_path)
+        with mock.patch.dict(os.environ, {"DOCKER_DRIVE_HOME": self.dd_home}):
+            self.config = load_config(path_override=cfg_path)
         self.config.docker["stop_timeout_seconds"] = 99
         self.config.udocker["stop_timeout_seconds"] = 7
 
@@ -1192,11 +1195,14 @@ class TestCLIFlagsAndEarlyValidation(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ddm-cli-")
         self.drive = os.path.join(self.tmp, "drive")
+        self.dd_home = os.path.join(self.tmp, "dd-home")
         os.makedirs(self.drive)
+        os.makedirs(self.dd_home)
         cfg_path = os.path.join(self.tmp, "cfg.json")
         with open(cfg_path, "w", encoding="utf-8") as fh:
             json.dump({"rclone": {"remote": self.drive, "root": ""}}, fh)
-        self.config = load_config(path_override=cfg_path)
+        with mock.patch.dict(os.environ, {"DOCKER_DRIVE_HOME": self.dd_home}):
+            self.config = load_config(path_override=cfg_path)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
